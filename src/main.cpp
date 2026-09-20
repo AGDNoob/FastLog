@@ -53,6 +53,14 @@ void print_top_delimiters(const std::array<uint64_t, 7>& counts) {
     std::cout << "\n";
 }
 
+// An unreadable file now carries a real status/reason instead of
+// silently looking like an empty one; report it as an error on stderr
+// instead of printing zeroed-out stats as if the scan had succeeded.
+void print_error(const FileStats& s) {
+    std::cerr << "file=" << s.filename << "\n"
+              << "error=" << s.error_message << "\n";
+}
+
 void print_stats(const FileStats& s) {
     std::cout << "file=" << s.filename << "\n"
               << "lines=" << format_number(s.stats.lines) << "\n"
@@ -187,15 +195,38 @@ int main(int argc, char* argv[]) {
     }
     
     bool recursive = !(argc >= 3 && std::strcmp(argv[2], "--flat") == 0);
-    
+
     try {
         if (std::filesystem::is_regular_file(path)) {
-            print_stats(Analyzer::analyze_file(path));
+            FileStats s = Analyzer::analyze_file(path);
+            // A file that couldn't be opened used to print as a
+            // normal (all-zero) result with exit code 0; report it as an
+            // error and fail instead.
+            if (!s.ok()) { print_error(s); return 1; }
+            print_stats(s);
         } else if (std::filesystem::is_directory(path)) {
             auto stats = Analyzer::analyze_directory(path, recursive);
             if (stats.empty()) { std::cout << "No text files found.\n"; return 0; }
-            for (const auto& s : stats) { print_stats(s); std::cout << "\n"; }
-            if (stats.size() > 1) print_aggregate(Analyzer::aggregate(stats));
+
+            // One unreadable file no longer poisons the whole
+            // batch's output -- every other file still gets printed and
+            // aggregated -- but the process now exits non-zero and lists
+            // which files failed, instead of silently succeeding.
+            bool any_failed = false;
+            std::vector<FileStats> ok_stats;
+            ok_stats.reserve(stats.size());
+            for (const auto& s : stats) {
+                if (s.ok()) {
+                    print_stats(s);
+                    std::cout << "\n";
+                    ok_stats.push_back(s);
+                } else {
+                    print_error(s);
+                    any_failed = true;
+                }
+            }
+            if (ok_stats.size() > 1) print_aggregate(Analyzer::aggregate(ok_stats));
+            if (any_failed) return 1;
         }
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";

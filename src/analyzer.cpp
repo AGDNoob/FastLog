@@ -4,7 +4,9 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 
 #ifdef _WIN32
@@ -24,6 +26,7 @@ namespace {
 struct MappedFile {
     const char* data = nullptr;
     size_t size = 0;
+    unsigned long last_error = 0; // GetLastError() / errno at the point open() failed
 #ifdef _WIN32
     HANDLE file_handle = INVALID_HANDLE_VALUE;
     HANDLE mapping_handle = nullptr;
@@ -35,31 +38,40 @@ struct MappedFile {
     MappedFile() = default;
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
-    
+
     bool open(const std::filesystem::path& path) {
 #ifdef _WIN32
-        file_handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        // FILE_SHARE_READ alone means a file another process has
+        // open for writing -- the normal state of an active log file,
+        // FastLog's primary use case -- cannot be opened at all. Sharing
+        // WRITE and DELETE too lets us read a file while it's still being
+        // appended to or rotated.
+        file_handle = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file_handle == INVALID_HANDLE_VALUE) return false;
-        
+        if (file_handle == INVALID_HANDLE_VALUE) { last_error = GetLastError(); return false; }
+
         LARGE_INTEGER file_size;
         if (!GetFileSizeEx(file_handle, &file_size)) {
+            last_error = GetLastError();
             CloseHandle(file_handle);
             file_handle = INVALID_HANDLE_VALUE;
             return false;
         }
         size = static_cast<size_t>(file_size.QuadPart);
         if (size == 0) return true;
-        
+
         mapping_handle = CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mapping_handle) {
+            last_error = GetLastError();
             CloseHandle(file_handle);
             file_handle = INVALID_HANDLE_VALUE;
             return false;
         }
-        
+
         data = static_cast<const char*>(MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, 0));
         if (!data) {
+            last_error = GetLastError();
             CloseHandle(mapping_handle);
             CloseHandle(file_handle);
             mapping_handle = nullptr;
@@ -68,19 +80,49 @@ struct MappedFile {
         }
 #else
         fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return false;
-        
+        if (fd < 0) { last_error = static_cast<unsigned long>(errno); return false; }
+
         struct stat st;
-        if (fstat(fd, &st) < 0) { ::close(fd); fd = -1; return false; }
-        
+        if (fstat(fd, &st) < 0) {
+            last_error = static_cast<unsigned long>(errno);
+            ::close(fd); fd = -1; return false;
+        }
+
         size = static_cast<size_t>(st.st_size);
         if (size == 0) return true;
-        
+
         data = static_cast<const char*>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
-        if (data == MAP_FAILED) { data = nullptr; ::close(fd); fd = -1; return false; }
-        madvise(const_cast<char*>(data), size, MADV_SEQUENTIAL | MADV_WILLNEED);
+        if (data == MAP_FAILED) {
+            last_error = static_cast<unsigned long>(errno);
+            data = nullptr; ::close(fd); fd = -1; return false;
+        }
+        // MADV_SEQUENTIAL (2) and MADV_WILLNEED (3) are plain enum
+        // *values*, not bitmasks -- `2 | 3 == 3`, so ORing them together
+        // silently discarded the sequential-access hint and left only
+        // MADV_WILLNEED in effect. They need two separate calls.
+        madvise(const_cast<char*>(data), size, MADV_SEQUENTIAL);
+        madvise(const_cast<char*>(data), size, MADV_WILLNEED);
 #endif
         return true;
+    }
+
+    // Turns the raw error code captured above into a human
+    // readable string for FileStats::error_message. Only ever called
+    // after open() has already returned false, so the extra formatting
+    // work never touches the (hot) success path.
+    std::string describe_error() const {
+#ifdef _WIN32
+        char buf[256];
+        DWORD len = FormatMessageA(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, static_cast<DWORD>(last_error), 0, buf, sizeof(buf), nullptr);
+        if (len == 0) return "Win32 error " + std::to_string(last_error);
+        std::string msg(buf, len);
+        while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+        return msg;
+#else
+        return std::strerror(static_cast<int>(last_error));
+#endif
     }
     
     void close() {
@@ -98,13 +140,91 @@ struct MappedFile {
 
 } // anonymous namespace
 
+namespace {
+
+// Single shared table of extensions FastLog treats as text, used
+// identically on Windows and Linux. Deliberately has no ""
+// wildcard entry -- the pre-rewrite Linux table had one, which combined
+// with std::filesystem::path::extension() returning "" both for
+// extension-less names AND for dotfiles like ".gitignore", silently
+// matched literally any name with no "real" extension; the dedicated
+// ".gitignore"/".env"/".dockerignore"/".editorconfig" entries the old
+// table also listed could therefore never actually be reached (verified
+// empirically: path(".gitignore").extension() == ""). The explicit
+// "extension-less name" check in looks_like_text_file() below now handles
+// all of those cases directly and identically on both platforms, instead
+// of relying on that accidental match.
+constexpr const char* kTextExtensions[] = {
+    ".txt", ".log", ".csv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
+    ".md", ".markdown", ".ini", ".cfg", ".conf", ".config",
+    ".tsv", ".ndjson", ".sql", ".sh", ".bash", ".ps1", ".bat", ".cmd",
+    ".py", ".js", ".ts", ".cpp", ".c", ".h", ".hpp", ".java", ".cs",
+    ".html", ".htm", ".css", ".scss", ".sass", ".less",
+};
+
+bool extension_is_known_text(std::string ext) {
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* known : kTextExtensions) {
+        if (ext == known) return true;
+    }
+    return false;
+}
+
+// One rule, applied identically on both platforms, for "is this
+// a text file FastLog should analyze". Previously Windows rejected every
+// extension-less file while Linux accepted them all (see the comment on
+// kTextExtensions above) -- the same directory tree produced different
+// results depending on OS. This keeps the more useful of the two previous
+// behaviors (accept extension-less names: LICENSE, Makefile, Dockerfile
+// are common and clearly text) on both platforms.
+bool looks_like_text_file(const std::string& filename) {
+    size_t dot = filename.rfind('.');
+    // No dot at all, or the only dot is the leading character of a
+    // dotfile (".gitignore", ".bashrc", ...): treat as extension-less.
+    if (dot == std::string::npos || dot == 0) return true;
+    return extension_is_known_text(filename.substr(dot));
+}
+
+#ifdef _WIN32
+// Operates on just the file name (see scan_directory_native's
+// call site below), not the accumulated full path -- the pre-rewrite
+// version searched for the last '.' in the WHOLE path, so a dot in a
+// parent directory's name (e.g. "C:\v1.0\LICENSE") could be mistaken for
+// this file's extension.
+bool looks_like_text_file(const wchar_t* filename) {
+    const wchar_t* dot = std::wcsrchr(filename, L'.');
+    if (!dot || dot == filename) return true; // no dot, or dotfile
+
+    std::string ext;
+    for (const wchar_t* p = dot; *p; ++p) {
+        // Every recognized extension is ASCII; a non-ASCII character here
+        // just means "won't match anything", same as any other
+        // unrecognized extension, so a lossy narrow-cast is fine.
+        ext += (*p <= 0x7F) ? static_cast<char>(*p) : '\xFF';
+    }
+    return extension_is_known_text(ext);
+}
+#endif
+
+} // anonymous namespace
+
 FileStats Analyzer::analyze_file(const std::filesystem::path& filepath) {
     FileStats result;
     result.filename = filepath.filename().string();
     
     MappedFile mf;
-    if (!mf.open(filepath)) return result;
-    
+    if (!mf.open(filepath)) {
+        // Previously fell through to `return result` with a
+        // silently all-zero FileStats, printed as if it were a genuinely
+        // empty file -- an unreadable file (permissions, an in-use lock
+        // even the wider sharing flags don't cover, a race with deletion
+        // between directory listing and open, ...) looked identical to a
+        // 0-byte one, and the process still exited 0.
+        result.status = FileStats::Status::OpenFailed;
+        result.error_message = mf.describe_error();
+        return result;
+    }
+
     result.total_bytes = mf.size;
     if (mf.size == 0) return result;
     
@@ -141,7 +261,11 @@ FileStats Analyzer::analyze_file(const std::filesystem::path& filepath) {
         result.stats.delimiters[5] = counts.pipes;
         result.stats.delimiters[6] = counts.spaces;
         result.stats.non_ascii_chars = counts.non_ascii;
-        result.stats.ascii_chars = mf.size - counts.non_ascii - counts.newlines;
+        // Newlines are ASCII bytes, and carriage returns weren't
+        // accounted for at all before. "ascii_chars" is simply "every byte
+        // that isn't one of the non-ASCII bytes SIMD already counted", not
+        // "every byte minus non-ASCII minus newlines".
+        result.stats.ascii_chars = mf.size - counts.non_ascii;
         
         // Alle newlines finden und dann line lengths ausrechnen
         std::vector<size_t> nl_positions(counts.newlines + 1);
@@ -206,7 +330,11 @@ FileStats Analyzer::analyze_file(const std::filesystem::path& filepath) {
         result.stats.delimiters[5] = counts.pipes;
         result.stats.delimiters[6] = counts.spaces;
         result.stats.non_ascii_chars = counts.non_ascii;
-        result.stats.ascii_chars = mf.size - counts.non_ascii - counts.newlines;
+        // Newlines are ASCII bytes, and carriage returns weren't
+        // accounted for at all before. "ascii_chars" is simply "every byte
+        // that isn't one of the non-ASCII bytes SIMD already counted", not
+        // "every byte minus non-ASCII minus newlines".
+        result.stats.ascii_chars = mf.size - counts.non_ascii;
         
         result.stats.lines = nl_count;
         if (mf.size > 0 && mf.data[mf.size - 1] != '\n') {
@@ -303,7 +431,7 @@ void scan_directory_native(
     const std::wstring& dir_path,
     bool recursive,
     std::vector<std::filesystem::path>& out_files,
-    const std::function<bool(const std::wstring&)>& filter
+    const std::function<bool(const wchar_t*)>& filter
 ) {
     std::wstring search_path = dir_path;
     if (!search_path.empty() && search_path.back() != L'\\' && search_path.back() != L'/') {
@@ -338,13 +466,23 @@ void scan_directory_native(
         std::wstring full_path = base_path + find_data.cFileName;
         
         if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            // Rekursiv wenn gewünscht
-            if (recursive) {
+            // A directory junction/symlink (FILE_ATTRIBUTE_REPARSE_POINT)
+            // can point back at one of its own ancestors, which would make
+            // unconditional recursion loop forever. Skip reparse points --
+            // std::filesystem::recursive_directory_iterator (used on the
+            // Linux side below) doesn't follow symlinks by default either,
+            // so this brings Windows in line with that existing behavior
+            // rather than introducing a new restriction.
+            bool is_reparse_point = (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (recursive && !is_reparse_point) {
                 scan_directory_native(full_path, true, out_files, filter);
             }
         } else {
-            // Reguläre file - check extension
-            if (filter(full_path)) {
+            // Reguläre file - check extension (pass just the file
+            // name, not the accumulated full path, so a dot in a parent
+            // directory's name can no longer be mistaken for this file's
+            // extension).
+            if (filter(find_data.cFileName)) {
                 out_files.emplace_back(full_path);
             }
         }
@@ -363,36 +501,13 @@ std::vector<FileStats> Analyzer::analyze_directory(
     std::vector<std::filesystem::path> files;
     
 #ifdef _WIN32
-    // Native Windows API - deutlich schneller als std::filesystem
-    auto filter = [](const std::wstring& path) -> bool {
-        // Extension extrahieren
-        size_t dot_pos = path.rfind(L'.');
-        if (dot_pos == std::wstring::npos || dot_pos == path.length() - 1) {
-            return false; // Keine extension = evtl. text file ohne ext
-        }
-        
-        std::wstring ext = path.substr(dot_pos);
-        // Lowercase
-        for (wchar_t& c : ext) {
-            if (c >= L'A' && c <= L'Z') c += 32;
-        }
-        
-        // Die üblichen text extensions
-        static const wchar_t* text_exts[] = {
-            L".txt", L".log", L".csv", L".json", L".jsonl", L".xml", L".yaml", L".yml",
-            L".md", L".markdown", L".ini", L".cfg", L".conf", L".config",
-            L".tsv", L".ndjson", L".sql", L".sh", L".bash", L".ps1", L".bat", L".cmd",
-            L".py", L".js", L".ts", L".cpp", L".c", L".h", L".hpp", L".java", L".cs",
-            L".html", L".htm", L".css", L".scss", L".sass", L".less",
-            L".env", L".gitignore", L".dockerignore", L".editorconfig"
-        };
-        
-        for (const wchar_t* te : text_exts) {
-            if (ext == te) return true;
-        }
-        return false;
+    // Native Windows API - deutlich schneller als std::filesystem. Extension
+    // matching itself now lives in the shared looks_like_text_file() above
+    // so both platforms agree on which files count as text.
+    auto filter = [](const wchar_t* filename) -> bool {
+        return looks_like_text_file(filename);
     };
-    
+
     files.reserve(1024); // Vorallokieren für weniger reallocs
     scan_directory_native(dirpath.wstring(), recursive, files, filter);
 #else
@@ -451,23 +566,12 @@ AggregateStats Analyzer::aggregate(const std::vector<FileStats>& file_stats) noe
 }
 
 bool Analyzer::is_text_file(const std::filesystem::path& filepath) {
-    static const char* text_extensions[] = {
-        ".txt", ".log", ".csv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
-        ".md", ".markdown", ".ini", ".cfg", ".conf", ".config",
-        ".tsv", ".ndjson", ".sql", ".sh", ".bash", ".ps1", ".bat", ".cmd",
-        ".py", ".js", ".ts", ".cpp", ".c", ".h", ".hpp", ".java", ".cs",
-        ".html", ".htm", ".css", ".scss", ".sass", ".less",
-        ".env", ".gitignore", ".dockerignore", ".editorconfig", ""
-    };
-    
-    std::string ext = filepath.extension().string();
-    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    
-    for (const char* text_ext : text_extensions) {
-        if (ext == text_ext) return true;
-    }
-    
-    return false; // binary check skippen weil zu langsam - extension reicht
+    // Delegates to the same looks_like_text_file() the
+    // Windows scan path uses, on just the file name -- see the comment on
+    // kTextExtensions above for why the old, separately-maintained
+    // per-platform tables disagreed on dotfiles and extension-less names.
+    return looks_like_text_file(filepath.filename().string());
+    // binary check skippen weil zu langsam - extension reicht
 }
 
 } // namespace fastlog

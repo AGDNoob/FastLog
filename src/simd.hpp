@@ -23,25 +23,65 @@ struct CharCounts {
     uint64_t non_ascii = 0;
 };
 
-// Checkt zur runtime ob die CPU AVX2 kann - cached weil sonst jedes mal cpuid aufrufen wär dumm
-inline bool cpu_has_avx2() noexcept {
-    static int cached = -1;
-    if (cached >= 0) return cached;
-    
 #ifdef _WIN32
+// Needs its own __attribute__((target("xsave"))) function because
+// _xgetbv is only usable where the compiler knows XSAVE is enabled --
+// calling it directly from a plain (non-targeted) function fails to
+// compile ("target specific option mismatch"), same reason hsum_avx2 etc.
+// below are pulled out of their callers instead of being inlined lambdas.
+__attribute__((target("xsave")))
+inline unsigned long long read_xcr0() noexcept {
+    return _xgetbv(0);
+}
+
+// CPUID leaf 7 EBX bit 5 only says the *CPU* implements AVX2; it says
+// nothing about whether the *OS* has enabled the extended register state
+// AVX2 needs. Executing an AVX2 instruction when the OS hasn't done that
+// raises #UD (illegal instruction), not a graceful fallback. The two
+// prerequisites, per the Intel/AMD manuals, are:
+//   1. CPUID.1:ECX.OSXSAVE[bit 27] -- the OS has exposed XSAVE/XGETBV.
+//   2. XGETBV(XCR0) bits 1 (SSE) and 2 (AVX) both set -- the OS actually
+//      opted in to saving/restoring the SSE+AVX register state (this is
+//      what Windows/Linux both do when they enable AVX support; a very
+//      old or minimal OS might expose OSXSAVE without setting this).
+// The Linux path doesn't need this: __builtin_cpu_supports("avx2") goes
+// through glibc's own CPU feature detection, which already accounts for
+// OS support.
+inline bool detect_avx2() noexcept {
     int info[4];
     __cpuid(info, 0);
-    if (info[0] >= 7) {
-        __cpuidex(info, 7, 0);
-        cached = (info[1] & (1 << 5)) ? 1 : 0;
-    } else {
-        cached = 0;
-    }
+    if (info[0] < 1) return false;
+
+    __cpuid(info, 1);
+    bool osxsave = (info[2] & (1 << 27)) != 0;
+    bool has_avx = (info[2] & (1 << 28)) != 0;
+    if (!osxsave || !has_avx) return false;
+
+    unsigned long long xcr0 = read_xcr0();
+    if ((xcr0 & 0x6) != 0x6) return false; // XMM (bit1) + YMM (bit2) state saved
+
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0; // AVX2 = EBX bit 5
+}
 #else
+inline bool detect_avx2() noexcept {
     __builtin_cpu_init();
-    cached = __builtin_cpu_supports("avx2") ? 1 : 0;
+    return __builtin_cpu_supports("avx2");
+}
 #endif
-    return cached;
+
+// Checkt zur runtime ob die CPU (und OS) AVX2 kann. Cached in a
+// function-local static: C++11 guarantees thread-safe one-time
+// initialization of magic statics, so concurrent callers from multiple
+// worker threads never race on the cached value (the previous
+// `static int cached` was a plain read/write from many threads with no
+// synchronization at all, formally a data race even though it happened to
+// work in practice).
+inline bool cpu_has_avx2() noexcept {
+    static const bool result = detect_avx2();
+    return result;
 }
 
 // ============================================================================
@@ -74,8 +114,8 @@ inline CharCounts count_chars_avx2_impl(const char* data, size_t len) noexcept {
     const __m256i vtab = _mm256_set1_epi8('\t');
     const __m256i vpipe = _mm256_set1_epi8('|');
     const __m256i vspace = _mm256_set1_epi8(' ');
-    const __m256i v127 = _mm256_set1_epi8(127);
-    
+    const __m256i vzero = _mm256_setzero_si256();
+
     size_t i = 0;
     
     __m256i acc_nl = _mm256_setzero_si256();
@@ -103,7 +143,14 @@ inline CharCounts count_chars_avx2_impl(const char* data, size_t len) noexcept {
         acc_tab = _mm256_sub_epi8(acc_tab, _mm256_cmpeq_epi8(v, vtab));
         acc_pipe = _mm256_sub_epi8(acc_pipe, _mm256_cmpeq_epi8(v, vpipe));
         acc_space = _mm256_sub_epi8(acc_space, _mm256_cmpeq_epi8(v, vspace));
-        acc_nonascii = _mm256_sub_epi8(acc_nonascii, _mm256_cmpgt_epi8(v, v127));
+        // _mm256_cmpgt_epi8 is a SIGNED comparison. The original
+        // `cmpgt(v, 127)` asked "is v (interpreted as int8) greater than
+        // the largest possible int8 value" -- never true for any byte, so
+        // non-ASCII detection only ever fired in the scalar tail below.
+        // Comparing `0 > v` (signed) is true exactly when v's sign bit is
+        // set, i.e. the byte's unsigned value is >= 0x80, which is what
+        // "non-ASCII" actually means here.
+        acc_nonascii = _mm256_sub_epi8(acc_nonascii, _mm256_cmpgt_epi8(vzero, v));
         
         if (++batch >= 255) {
             result.newlines += hsum_avx2(acc_nl);
@@ -196,14 +243,14 @@ inline CharCounts count_chars_sse2_impl(const char* data, size_t len) noexcept {
     const __m128i vtab = _mm_set1_epi8('\t');
     const __m128i vpipe = _mm_set1_epi8('|');
     const __m128i vspace = _mm_set1_epi8(' ');
-    const __m128i v127 = _mm_set1_epi8(127);
-    
+    const __m128i vzero = _mm_setzero_si128();
+
     size_t i = 0;
-    
+
     for (; i + 64 <= len; i += 64) {
         for (int j = 0; j < 4; j++) {
             __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i + j*16));
-            
+
             result.newlines += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vnewline)));
             result.carriage_returns += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vcr)));
             result.commas += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vcomma)));
@@ -213,13 +260,16 @@ inline CharCounts count_chars_sse2_impl(const char* data, size_t len) noexcept {
             result.tabs += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vtab)));
             result.pipes += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vpipe)));
             result.spaces += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vspace)));
-            result.non_ascii += __builtin_popcount(_mm_movemask_epi8(_mm_cmpgt_epi8(v, v127)));
+            // Same reasoning as the AVX2 impl above: signed
+            // `cmpgt(v, 127)` is never true; `cmpgt(0, v)` correctly tests
+            // the sign bit (byte >= 0x80).
+            result.non_ascii += __builtin_popcount(_mm_movemask_epi8(_mm_cmpgt_epi8(vzero, v)));
         }
     }
-    
+
     for (; i + 16 <= len; i += 16) {
         __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-        
+
         result.newlines += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vnewline)));
         result.carriage_returns += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vcr)));
         result.commas += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vcomma)));
@@ -229,7 +279,7 @@ inline CharCounts count_chars_sse2_impl(const char* data, size_t len) noexcept {
         result.tabs += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vtab)));
         result.pipes += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vpipe)));
         result.spaces += __builtin_popcount(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vspace)));
-        result.non_ascii += __builtin_popcount(_mm_movemask_epi8(_mm_cmpgt_epi8(v, v127)));
+        result.non_ascii += __builtin_popcount(_mm_movemask_epi8(_mm_cmpgt_epi8(vzero, v)));
     }
     
     for (; i < len; i++) {

@@ -33,12 +33,25 @@ struct alignas(64) ChunkStats {
 };
 
 struct FileStats {
+    // A file FastLog couldn't open (permissions, a lock the
+    // sharing flags don't cover, a race where it disappeared
+    // between directory listing and open, ...) used to come back as a
+    // silently all-zero FileStats, printed as if it were a real empty
+    // file with exit code 0. `status` lets callers (main.cpp) tell "this
+    // file is genuinely empty" apart from "this file could not be read
+    // at all" and report/exit accordingly.
+    enum class Status : uint8_t { Ok, OpenFailed };
+
     std::string filename;
     uint64_t total_bytes = 0;
     ChunkStats stats;
     bool has_bom = false;
     uint8_t encoding_type = 0;
-    
+    Status status = Status::Ok;
+    std::string error_message; // populated iff status != Ok
+
+    bool ok() const noexcept { return status == Status::Ok; }
+
     double empty_line_percent() const noexcept {
         if (stats.lines == 0) return 0.0;
         return (static_cast<double>(stats.empty_lines) / stats.lines) * 100.0;
