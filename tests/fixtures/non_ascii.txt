@@ -1,0 +1,3 @@
+plain ascii line
+café, naïve, Bücher
+100% ASCII again

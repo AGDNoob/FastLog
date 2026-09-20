@@ -1,5 +1,5 @@
 #include "analyzer.hpp"
-#include "simd.hpp"
+#include "kernel/dispatch.hpp"
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -241,180 +241,40 @@ FileStats Analyzer::analyze_file(const std::filesystem::path& filepath) {
         result.encoding_type = 4;
     }
     
-    // Unter 4MB lohnt sich multithreading nicht - overhead frisst den speedup auf
-    constexpr size_t PARALLEL_THRESHOLD = 4 * 1024 * 1024;
-    
-    unsigned int num_threads = std::thread::hardware_concurrency();
-    if (num_threads == 0) num_threads = 4;
-    
-    if (mf.size < PARALLEL_THRESHOLD || num_threads == 1) {
-        // Kleine files: single thread reicht, SIMD ballert trotzdem
-        auto counts = simd::count_chars(mf.data, mf.size);
-        
-        result.stats.lf_count = counts.newlines;
-        result.stats.crlf_count = 0;
-        result.stats.delimiters[0] = counts.commas;
-        result.stats.delimiters[1] = counts.semicolons;
-        result.stats.delimiters[2] = counts.colons;
-        result.stats.delimiters[3] = counts.equals;
-        result.stats.delimiters[4] = counts.tabs;
-        result.stats.delimiters[5] = counts.pipes;
-        result.stats.delimiters[6] = counts.spaces;
-        result.stats.non_ascii_chars = counts.non_ascii;
-        // Newlines are ASCII bytes, and carriage returns weren't
-        // accounted for at all before. "ascii_chars" is simply "every byte
-        // that isn't one of the non-ASCII bytes SIMD already counted", not
-        // "every byte minus non-ASCII minus newlines".
-        result.stats.ascii_chars = mf.size - counts.non_ascii;
-        
-        // Alle newlines finden und dann line lengths ausrechnen
-        std::vector<size_t> nl_positions(counts.newlines + 1);
-        size_t nl_count = simd::find_newlines(mf.data, mf.size, nl_positions.data(), counts.newlines + 1);
-        
-        result.stats.lines = nl_count;
-        if (mf.data[mf.size - 1] != '\n') {
-            result.stats.lines++; // letzte zeile hat kein newline am ende
-        }
-        
-        size_t prev = 0;
-        for (size_t i = 0; i < nl_count; i++) {
-            size_t pos = nl_positions[i];
-            size_t line_len = pos - prev;
-            
-            if (line_len > 0 && mf.data[pos - 1] == '\r') {
-                result.stats.crlf_count++;
-                line_len--;
-            }
-            
-            result.stats.line_length_sum += line_len;
-            if (line_len > result.stats.max_line_length) {
-                result.stats.max_line_length = line_len;
-            }
-            if (line_len == 0) {
-                result.stats.empty_lines++;
-            }
-            
-            prev = pos + 1;
-        }
-        
-        // Falls die datei nicht mit newline endet gibts noch ne letzte zeile
-        if (prev < mf.size) {
-            size_t line_len = mf.size - prev;
-            result.stats.line_length_sum += line_len;
-            if (line_len > result.stats.max_line_length) {
-                result.stats.max_line_length = line_len;
-            }
-            if (line_len == 0) {
-                result.stats.empty_lines++;
-            }
-        }
-        
-        result.stats.lf_count = nl_count - result.stats.crlf_count;
-        
-    } else {
-        // Große files: multi-threading anschmeißen, jeder thread kriegt n stück
-        
-        // Erstmal alle chars zählen mit SIMD - geht am schnellsten
-        auto counts = simd::count_chars(mf.data, mf.size);
-        
-        // Jetzt alle newline positionen sammeln damit wir die arbeit aufteilen können
-        std::vector<size_t> nl_positions(counts.newlines + 1);
-        size_t nl_count = simd::find_newlines(mf.data, mf.size, nl_positions.data(), counts.newlines + 1);
-        
-        // Die char counts schon mal abspeichern - das war der einfache teil
-        result.stats.delimiters[0] = counts.commas;
-        result.stats.delimiters[1] = counts.semicolons;
-        result.stats.delimiters[2] = counts.colons;
-        result.stats.delimiters[3] = counts.equals;
-        result.stats.delimiters[4] = counts.tabs;
-        result.stats.delimiters[5] = counts.pipes;
-        result.stats.delimiters[6] = counts.spaces;
-        result.stats.non_ascii_chars = counts.non_ascii;
-        // Newlines are ASCII bytes, and carriage returns weren't
-        // accounted for at all before. "ascii_chars" is simply "every byte
-        // that isn't one of the non-ASCII bytes SIMD already counted", not
-        // "every byte minus non-ASCII minus newlines".
-        result.stats.ascii_chars = mf.size - counts.non_ascii;
-        
-        result.stats.lines = nl_count;
-        if (mf.size > 0 && mf.data[mf.size - 1] != '\n') {
-            result.stats.lines++;
-        }
-        
-        // Jetzt line lengths parallel ausrechnen - jeder thread kriegt ~gleich viele lines
-        size_t lines_per_thread = (nl_count + num_threads - 1) / num_threads;
-        std::vector<ChunkStats> thread_stats(num_threads);
-        std::vector<std::thread> threads;
-        
-        std::atomic<size_t> next_chunk{0};
-        
-        auto worker = [&]() {
-            while (true) {
-                size_t chunk_idx = next_chunk.fetch_add(1, std::memory_order_relaxed);
-                if (chunk_idx >= num_threads) break;
-                
-                size_t start_line = chunk_idx * lines_per_thread;
-                size_t end_line = std::min(start_line + lines_per_thread, nl_count);
-                
-                if (start_line >= nl_count) break;
-                
-                ChunkStats& local = thread_stats[chunk_idx];
-                local.lines = end_line - start_line;
-                
-                size_t prev_pos = (start_line == 0) ? 0 : nl_positions[start_line - 1] + 1;
-                
-                for (size_t i = start_line; i < end_line; i++) {
-                    size_t nl_pos = nl_positions[i];
-                    size_t line_len = nl_pos - prev_pos;
-                    
-                    if (line_len > 0 && mf.data[nl_pos - 1] == '\r') {
-                        local.crlf_count++;
-                        line_len--;
-                    }
-                    
-                    local.line_length_sum += line_len;
-                    if (line_len > local.max_line_length) {
-                        local.max_line_length = line_len;
-                    }
-                    if (line_len == 0) {
-                        local.empty_lines++;
-                    }
-                    
-                    prev_pos = nl_pos + 1;
-                }
-            }
-        };
-        
-        for (unsigned int i = 1; i < num_threads; i++) {
-            threads.emplace_back(worker);
-        }
-        worker(); // main thread macht auch mit statt nur rumzusitzen
-        
-        for (auto& t : threads) t.join();
-        
-        // Ergebnisse zusammenführen
-        for (const auto& ts : thread_stats) {
-            result.stats.crlf_count += ts.crlf_count;
-            result.stats.empty_lines += ts.empty_lines;
-            result.stats.line_length_sum += ts.line_length_sum;
-            if (ts.max_line_length > result.stats.max_line_length) {
-                result.stats.max_line_length = ts.max_line_length;
-            }
-        }
-        
-        result.stats.lf_count = nl_count - result.stats.crlf_count;
-        
-        // Noch checken ob letzte zeile ohne newline - kommt oft vor
-        if (mf.size > 0 && mf.data[mf.size - 1] != '\n') {
-            size_t prev = nl_count > 0 ? nl_positions[nl_count - 1] + 1 : 0;
-            size_t line_len = mf.size - prev;
-            result.stats.line_length_sum += line_len;
-            if (line_len > result.stats.max_line_length) {
-                result.stats.max_line_length = line_len;
-            }
+    // One fused pass over the whole file replaces the old
+    // count_chars() + find_newlines() double scan and the nl_positions
+    // array -- see src/kernel/avx2.hpp and scalar.hpp for the
+    // algorithm. This also collapses the pre-rewrite code's separate
+    // single-threaded and multi-threaded branches (which duplicated the
+    // line-length/CRLF/empty-line logic and its "unterminated final line"
+    // special case) into one path; multi-threaded scanning of a single
+    // large file is done via the thread pool and
+    // kernel::compute_chunk_bounds, layered on top of this same
+    // single-chunk call rather than replacing it.
+    kernel::ScanResult scan = kernel::scan_range(mf.data, mf.size);
+
+    result.stats.delimiters = scan.delimiters;
+    result.stats.non_ascii_chars = scan.non_ascii_chars;
+    result.stats.ascii_chars = scan.ascii_chars;
+    result.stats.crlf_count = scan.crlf_count;
+    result.stats.lf_count = scan.lf_count;
+    result.stats.lines = scan.lines;
+    result.stats.empty_lines = scan.empty_lines;
+    result.stats.line_length_sum = scan.line_length_sum;
+    result.stats.max_line_length = scan.max_line_length;
+
+    // Fold in the file's one possible unterminated final line (no
+    // trailing '\n') exactly once -- replaces the two near-duplicate
+    // "if (data[size-1] != '\n')" blocks that existed in the pre-rewrite
+    // single- and multi-threaded code paths.
+    if (scan.tail_len > 0) {
+        result.stats.lines++;
+        result.stats.line_length_sum += scan.tail_len;
+        if (scan.tail_len > result.stats.max_line_length) {
+            result.stats.max_line_length = scan.tail_len;
         }
     }
-    
+
     // Encoding raten wenn kein BOM da ist - ASCII wenn nur ascii chars, sonst UTF-8
     if (!result.has_bom) {
         result.encoding_type = (result.stats.non_ascii_chars == 0) ? 0 : 1;

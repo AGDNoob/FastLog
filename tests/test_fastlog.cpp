@@ -7,14 +7,29 @@
 //   Scalar kernel checked against hand-computed expected values
 //            (it has no other kernel to be diffed against yet).
 //   Sse2/avx2 kernels diffed against the scalar oracle, for every
-//            corpus case, and split into every chunk count in {1,2,3,7,64}.
+//            corpus case, and split into every chunk count in {1,2,3,7,64}
+//            (test_kernels_agree_with_oracle). IMPORTANT LIMITATION found
+//            during the kernel rewrite: calling avx2::scan_range directly, in a tight
+//            loop, from within this same small binary is exactly the
+//            condition under which the compiler is free to inline the
+//            whole thing away -- which is exactly what hid a real,
+//            reproducible crash (see avx2.hpp's detail::flush_accumulators
+//            doc comment) that only manifested through a genuine
+//            non-inlined call crossing the Windows x64 ABI boundary, i.e.
+//            the way the real fastlog.exe actually calls it. This file's
+//            checks are necessary but demonstrably NOT sufficient on their
+//            own; see tests/cli_regression.cpp for the end-to-end
+//            real-binary check that actually caught that bug.
 //   ThreadPool-level tests (parallel_for correctness, exception
 //            propagation, chunk-count-independence end to end).
 //
 // Run via `ctest` (registered in CMakeLists.txt) or directly.
 
-#include "../src/kernel/scalar.hpp"
+#include "../src/kernel/avx2.hpp"
 #include "../src/kernel/chunking.hpp"
+#include "../src/kernel/dispatch.hpp"
+#include "../src/kernel/scalar.hpp"
+#include "../src/kernel/sse2.hpp"
 #include "corpus.hpp"
 
 #include <cstdio>
@@ -45,7 +60,10 @@ void check_eq(const T& actual, const T& expected, const std::string& what) {
 }
 
 using fastlog::kernel::ScanResult;
-using fastlog::kernel::scalar::scan_range;
+namespace scalar = fastlog::kernel::scalar;
+namespace sse2 = fastlog::kernel::sse2;
+namespace avx2 = fastlog::kernel::avx2;
+using scalar::scan_range; // the default/unqualified oracle used throughout the tests
 
 // ---------------------------------------------------------------------
 // Hand-computed expected values for the scalar oracle itself.
@@ -153,14 +171,23 @@ void test_scalar_basic_cases() {
 // independent of the thread pool.
 // ---------------------------------------------------------------------
 
-ScanResult scan_via_chunks(const std::string& s, size_t max_chunks) {
+using ScanFn = ScanResult (*)(const char*, size_t) noexcept;
+
+// Shared by the scalar-only chunking tests below AND the cross-kernel
+// differential tests: splits `s` into up to `max_chunks` newline-snapped
+// pieces, scans each with `fn`, merges them, and folds in the file's one
+// possible unterminated final line -- exactly what Analyzer::analyze_file
+// does in analyzer.cpp, reimplemented here (deliberately not shared code)
+// so a bug in analyzer.cpp's own merge/tail-fold logic can't silently
+// cancel out against an identical bug in the test.
+ScanResult scan_via_chunks(const std::string& s, size_t max_chunks, ScanFn fn) {
     auto bounds = fastlog::kernel::compute_chunk_bounds(s.data(), s.size(), max_chunks);
     ScanResult merged;
     size_t last_nonempty_tail = 0;
     for (size_t i = 0; i + 1 < bounds.size(); ++i) {
         size_t start = bounds[i], end = bounds[i + 1];
         if (end <= start) continue;
-        ScanResult part = scan_range(s.data() + start, end - start);
+        ScanResult part = fn(s.data() + start, end - start);
         merged.merge(part);
         last_nonempty_tail = part.tail_len; // last non-empty chunk wins (see analyzer.cpp)
     }
@@ -173,8 +200,8 @@ ScanResult scan_via_chunks(const std::string& s, size_t max_chunks) {
     return merged;
 }
 
-ScanResult scan_whole_with_tail(const std::string& s) {
-    ScanResult r = scan_range(s.data(), s.size());
+ScanResult scan_whole_with_tail(const std::string& s, ScanFn fn) {
+    ScanResult r = fn(s.data(), s.size());
     if (r.tail_len > 0) {
         r.lines++;
         r.line_length_sum += r.tail_len;
@@ -215,10 +242,62 @@ void test_chunked_matches_single_shot() {
     const size_t chunk_counts[] = {1, 2, 3, 7, 64};
 
     for (const auto& c : corpus) {
-        ScanResult expected = scan_whole_with_tail(c.data);
+        ScanResult expected = scan_whole_with_tail(c.data, scalar::scan_range);
         for (size_t k : chunk_counts) {
-            ScanResult actual = scan_via_chunks(c.data, k);
+            ScanResult actual = scan_via_chunks(c.data, k, scalar::scan_range);
             check(actual == expected, "chunked==single-shot: " + c.name + " k=" + std::to_string(k));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The actual point of the scalar oracle. Every corpus case, at
+// every chunk count in {1,2,3,7,64}, must produce BIT-IDENTICAL results
+// across scalar, SSE2 and AVX2. This is the test that would have caught
+// the non-ASCII bug immediately (a signed-vs-unsigned SIMD compare bug is invisible to
+// "does it compile" and easy to miss by inspection, but glares out the
+// moment SSE2/AVX2 output is compared byte-for-byte against a
+// deliberately naive oracle).
+//
+// AVX2 support is checked at runtime (fastlog::kernel::cpu_supports_avx2)
+// rather than assumed: the AVX2 kernel is always compiled in (GCC's
+// per-function target attribute allows that on any x86-64 target), but
+// actually calling it on a CPU that lacks AVX2 would be a genuine illegal
+// instruction, not a test failure. SSE2 is checked too, even though it is effectively always
+// present on x86-64, for the same reason: no kernel is ever invoked
+// without confirming this machine can run it first.
+// ---------------------------------------------------------------------
+
+void test_kernels_agree_with_oracle() {
+    auto corpus = fastlog::test::build_corpus();
+    const size_t chunk_counts[] = {1, 2, 3, 7, 64};
+
+    bool has_sse2 = fastlog::kernel::cpu_supports_sse2();
+    bool has_avx2 = fastlog::kernel::cpu_supports_avx2();
+
+    struct { const char* name; ScanFn fn; bool available; } kernels[] = {
+        {"sse2", sse2::scan_range, has_sse2},
+        {"avx2", avx2::scan_range, has_avx2},
+    };
+
+    for (const auto& c : corpus) {
+        ScanResult oracle = scan_whole_with_tail(c.data, scalar::scan_range);
+        for (const auto& kern : kernels) {
+            if (!kern.available) {
+                // Documented, not silently skipped: if this ever fires in
+                // CI it means the SSE2/AVX2 path went completely
+                // unverified on that run.
+                std::fprintf(stderr, "SKIP: %s not supported on this CPU, skipping %s checks\n", kern.name,
+                             kern.name);
+                continue;
+            }
+            ScanResult whole = scan_whole_with_tail(c.data, kern.fn);
+            check(whole == oracle, std::string(kern.name) + "==scalar (whole buffer): " + c.name);
+            for (size_t k : chunk_counts) {
+                ScanResult chunked = scan_via_chunks(c.data, k, kern.fn);
+                check(chunked == oracle,
+                      std::string(kern.name) + "==scalar (k=" + std::to_string(k) + "): " + c.name);
+            }
         }
     }
 }
@@ -229,6 +308,7 @@ int main() {
     test_scalar_basic_cases();
     test_chunking_bounds_invariants();
     test_chunked_matches_single_shot();
+    test_kernels_agree_with_oracle();
 
     std::fprintf(stderr, "%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -86,3 +86,24 @@ set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage:")
 
 add_test(NAME cli_missing_path_fails COMMAND fastlog /no/such/path/should/exist)
 set_tests_properties(cli_missing_path_fails PROPERTIES WILL_FAIL TRUE)
+
+# Permanent regression: a file with known non-ASCII bytes must be
+# reported as UTF-8 with ascii_ratio < 100%, not silently misdetected as
+# pure ASCII (see tests/fixtures/non_ascii.txt).
+# Uses a small dedicated fixture rather than relying on incidental
+# non-ASCII bytes in a source file's comments, which could change for
+# unrelated reasons.
+add_test(NAME cli_b1_non_ascii_encoding
+         COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/non_ascii.txt")
+set_tests_properties(cli_b1_non_ascii_encoding PROPERTIES
+    PASS_REGULAR_EXPRESSION "encoding=UTF-8")
+
+# End-to-end kernel regression test: runs the REAL fastlog
+# executable -- not kernel functions called in-process -- against a
+# multi-megabyte fixture under every kernel. See tests/cli_regression.cpp
+# for why this exists: it is the only test in this suite that would have
+# caught (and does catch, per its own commit history) a real crash that
+# the in-process differential tests missed because the compiler inlined
+# the bug away in that context.
+add_executable(cli_regression_test tests/cli_regression.cpp)
+add_test(NAME cli_kernel_regression COMMAND cli_regression_test $<TARGET_FILE:fastlog>)
