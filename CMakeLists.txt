@@ -30,3 +30,28 @@ endif()
 
 # Für cmake install falls jemand das braucht
 install(TARGETS fastlog DESTINATION bin)
+
+# ============================================================================
+# Tests -- a single self-contained executable, no test
+# framework dependency (see tests/test_fastlog.cpp for rationale), plus a
+# handful of CTest-driven CLI smoke/golden checks against the real binary.
+# ============================================================================
+enable_testing()
+
+add_executable(fastlog_tests tests/test_fastlog.cpp)
+target_include_directories(fastlog_tests PRIVATE src)
+add_test(NAME kernel_tests COMMAND fastlog_tests)
+
+# CLI-level smoke tests against the real executable. Kept deliberately
+# small and limited to behavior that is stable over time.
+add_test(NAME cli_no_args_fails COMMAND fastlog)
+set_tests_properties(cli_no_args_fails PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli_version COMMAND fastlog --version)
+set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "FastLog v")
+
+add_test(NAME cli_help COMMAND fastlog --help)
+set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage:")
+
+add_test(NAME cli_missing_path_fails COMMAND fastlog /no/such/path/should/exist)
+set_tests_properties(cli_missing_path_fails PROPERTIES WILL_FAIL TRUE)

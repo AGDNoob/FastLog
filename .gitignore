@@ -10,3 +10,6 @@ dist/
 
 # Test files
 *.log
+
+# clangd index cache
+.cache/
