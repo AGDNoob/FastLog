@@ -75,9 +75,11 @@ the memory manager's locks across threads.
 
 Now each thread reads its part of the file with positional reads (`ReadFile` with an
 offset / `pread`) into its own 1 MB buffer and scans it while it's hot in cache. Same
-file: ~17-19 GB/s. The kernel itself runs at ~19.5 GB/s per core, so the remaining
-limit is the OS copying out of its file cache. Files that aren't cached are limited by
-the SSD.
+file: ~17-19 GB/s on Windows, ~35 GB/s on Linux (mmap there: ~14 GB/s). The kernel
+itself runs at ~19.5 GB/s per core, so the remaining limit is the OS copying out of its
+file cache. Files that aren't cached are limited by the SSD -- and there the old mmap
+version was worse still: 12 threads faulting in pages all over the file turn one
+sequential read into many small random ones.
 
 Large files (>4 MB) are split into chunks whose boundaries are snapped to the next `\n`,
 so every chunk holds only whole lines and the per-chunk results simply add up. The
@@ -186,6 +188,21 @@ Ryzen 5 5600X, 2x16 GB DDR4-3200, Kingston NV1 NVMe, Windows 11, file in OS cach
 (Wall clock including ~45 ms process start. `--time` reports the analysis itself:
 ~92 ms for the 1.47 GB log, i.e. ~17 GB/s.)
 
+Cold start -- program and input freshly copied without going through the cache (Windows)
+or page cache dropped (Linux), so nothing is in RAM yet. Median of 3+ runs, wall clock:
+
+| Input                  | OS                 | before (mmap)  | now     | limit            |
+| ---------------------- | ------------------ | -------------- | ------- | ---------------- |
+| 1.47 GB log (HDFS)     | Windows 11         | 1.40 s (\*)    | 0.86 s  | SSD, ~1.85 GB/s  |
+| 1.47 GB log (HDFS)     | Linux (WSL2)       | 1.55 s         | 0.99 s  | SSD via WSL disk |
+| 4,000 files x 100 KB   | Windows 11         | 2.80 s         | 2.67 s  | file open cost   |
+| 4,000 files x 100 KB   | Linux (WSL2)       | 0.43 s         | 0.42 s  |                  |
+
+(\*) 2 of 6 cold runs of the mmap version took ~11 s instead. Warm (cached), Linux:
+50 ms now vs. 116 ms before for the 1.47 GB log. On Windows, opening 4,000 freshly
+written files costs ~2.8 s even for a plain read loop (file system + virus scanner),
+so that row is at the floor either way.
+
 ## Files
 
 ```text
@@ -193,9 +210,13 @@ src/
 ├── main.cpp           CLI, argument parsing, output formatting
 ├── analyzer.cpp       file reading, chunking, encoding detection, directory scanning
 ├── analyzer.hpp       public API
-├── io.hpp             positional file reads, per-thread buffers
+├── read_buffer.hpp    per-thread read buffers
 ├── pool.hpp           thread pool
 ├── stats.hpp          result structures
+├── platform/
+│   ├── platform.hpp   OS interface: file reads, directory listing, console, update check
+│   ├── windows/       ReadFile, FindFirstFileExW, long paths, WinINet
+│   └── linux/         pread, openat/readdir, curl
 └── kernel/
     ├── avx2.hpp       AVX2 kernel + SIMD UTF-8 validation
     ├── sse2.hpp       SSE2 fallback

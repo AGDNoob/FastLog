@@ -1,24 +1,19 @@
 #include "analyzer.hpp"
-#include "io.hpp"
 #include "kernel/chunking.hpp"
 #include "kernel/dispatch.hpp"
 #include "kernel/utf16.hpp"
+#include "platform/platform.hpp"
 #include "pool.hpp"
+#include "read_buffer.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <cwchar>
-
-#ifdef _WIN32
-    #ifndef WIN32_LEAN_AND_MEAN
-        #define WIN32_LEAN_AND_MEAN
-    #endif
-    #include <windows.h>
-#endif
 
 namespace fastlog {
 
 namespace fs = std::filesystem;
+using platform::InputFile;
+using platform::kReadBlockBytes;
 
 namespace {
 
@@ -26,16 +21,6 @@ std::string to_utf8(const fs::path& p) {
     auto u8 = p.u8string(); // never throws for unrepresentable chars, unlike string() on Windows
     return std::string(u8.begin(), u8.end());
 }
-
-#ifdef _WIN32
-std::string to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-#endif
 
 // ---------------------------------------------------------------------------
 // Which files count as text in a directory scan
@@ -57,26 +42,6 @@ bool extension_is_known_text(std::string ext) {
     }
     return false;
 }
-
-// Extension-less names (LICENSE, Makefile) and dotfiles (.gitignore)
-// are accepted on both platforms; otherwise the extension must be known.
-bool looks_like_text_file(const std::string& filename) {
-    size_t dot = filename.rfind('.');
-    if (dot == std::string::npos || dot == 0) return true;
-    return extension_is_known_text(filename.substr(dot));
-}
-
-#ifdef _WIN32
-// Looks at the file NAME only, never the accumulated path, so a dot in
-// a parent directory ("C:\v1.0\LICENSE") isn't taken for an extension.
-bool looks_like_text_file(const wchar_t* filename) {
-    const wchar_t* dot = std::wcsrchr(filename, L'.');
-    if (!dot || dot == filename) return true;
-    std::string ext;
-    for (const wchar_t* p = dot; *p; ++p) ext += (*p <= 0x7F) ? static_cast<char>(*p) : '\xFF';
-    return extension_is_known_text(ext);
-}
-#endif
 
 // ---------------------------------------------------------------------------
 // Scheduling constants
@@ -178,6 +143,16 @@ bool scan_utf16_range(InputFile& f, uint64_t begin, uint64_t end, bool big_endia
 
 } // anonymous namespace
 
+// Extension-less names (LICENSE, Makefile) and dotfiles (.gitignore)
+// are accepted on both platforms; otherwise the extension must be known.
+// Only ever called with a file NAME, never a path, so a dot in a
+// parent directory ("C:\v1.0\LICENSE") can't be taken for an extension.
+bool is_text_file_name(const std::string& filename) {
+    const size_t dot = filename.rfind('.');
+    if (dot == std::string::npos || dot == 0) return true;
+    return extension_is_known_text(filename.substr(dot));
+}
+
 // ===========================================================================
 // analyze_file
 // ===========================================================================
@@ -186,7 +161,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
     FileStats result;
     result.filename = to_utf8(filepath.filename());
 
-    const fs::path os_path = native_long_path(filepath);
+    const fs::path os_path = platform::native_path(filepath);
     InputFile f;
     if (!f.open(os_path)) {
         // An unreadable file is an error, not a silently empty result.
@@ -302,92 +277,9 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
     return result;
 }
 
-// ===========================================================================
-// Paths and directory listing
-// ===========================================================================
-
-fs::path Analyzer::native_long_path(const fs::path& p) {
-#ifdef _WIN32
-    if (p.native().rfind(L"\\\\?\\", 0) == 0) return p; // already long-path form (directory listings)
-    std::error_code ec;
-    fs::path abs = fs::absolute(p, ec);
-    if (ec) return p;
-    // "\\?\" turns off all path normalization, so ".." and "/" must be
-    // resolved first.
-    std::wstring w = abs.lexically_normal().make_preferred().native();
-    if (w.rfind(L"\\\\?\\", 0) == 0) return fs::path(w);
-    if (w.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
-    return fs::path(L"\\\\?\\" + w);
-#else
-    return p;
-#endif
-}
-
-#ifdef _WIN32
-namespace {
-
-// Native enumeration -- much faster than std::filesystem for many files.
-// `rel` is the path relative to the scan root, for the display name.
-void scan_directory_native(const std::wstring& dir_path, const std::wstring& rel, bool recursive,
-                           const std::string& prefix, std::vector<InputEntry>& out) {
-    std::wstring base = dir_path;
-    if (!base.empty() && base.back() != L'\\') base += L'\\';
-
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileExW((base + L'*').c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
-                                FIND_FIRST_EX_LARGE_FETCH);
-    if (h == INVALID_HANDLE_VALUE) return; // unreadable directory: skip, not fatal
-
-    do {
-        if (fd.cFileName[0] == L'.' &&
-            (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
-            continue;
-        }
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            // Never follow junctions/symlinks -- they can point back
-            // at an ancestor and recurse forever.
-            if (recursive && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                scan_directory_native(base + fd.cFileName, rel + fd.cFileName + L'\\', true, prefix, out);
-            }
-        } else if (looks_like_text_file(fd.cFileName)) {
-            uint64_t size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-            out.push_back({fs::path(base + fd.cFileName), size, prefix + to_utf8(rel + fd.cFileName)});
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-}
-
-} // anonymous namespace
-#endif
-
 std::vector<InputEntry> Analyzer::list_directory(const fs::path& dirpath, bool recursive,
                                                  const std::string& display_prefix) {
-    std::vector<InputEntry> files;
-#ifdef _WIN32
-    files.reserve(1024);
-    scan_directory_native(native_long_path(dirpath).native(), L"", recursive, display_prefix, files);
-#else
-    // A subdirectory we can't read used to throw out of the iterator and
-    // turn the WHOLE scan into "No text files found". Skip permission
-    // errors and use error_code overloads so a bad entry only costs itself.
-    auto consider = [&](const fs::directory_entry& entry) {
-        std::error_code ec;
-        if (!entry.is_regular_file(ec) || ec) return;
-        if (!looks_like_text_file(entry.path().filename().string())) return;
-        uint64_t size = entry.file_size(ec);
-        files.push_back({entry.path(), ec ? 0 : size, display_prefix + to_utf8(entry.path().lexically_relative(dirpath))});
-    };
-    std::error_code ec;
-    const auto opts = fs::directory_options::skip_permission_denied;
-    if (recursive) {
-        fs::recursive_directory_iterator it(dirpath, opts, ec), end;
-        for (; !ec && it != end; it.increment(ec)) consider(*it);
-    } else {
-        fs::directory_iterator it(dirpath, opts, ec), end;
-        for (; !ec && it != end; it.increment(ec)) consider(*it);
-    }
-#endif
-    return files;
+    return platform::list_directory(dirpath, recursive, display_prefix);
 }
 
 // ===========================================================================

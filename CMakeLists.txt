@@ -54,16 +54,29 @@ endif()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
+# Platform layer: one implementation directory per OS behind
+# src/platform/platform.hpp. Everything else is shared.
+if(WIN32)
+    set(FASTLOG_PLATFORM_DIR src/platform/windows)
+elseif(UNIX)
+    set(FASTLOG_PLATFORM_DIR src/platform/linux) # POSIX; also the basis for macOS/BSD
+else()
+    message(FATAL_ERROR "Unsupported platform")
+endif()
+
 add_executable(fastlog
     src/main.cpp
     src/analyzer.cpp
+    ${FASTLOG_PLATFORM_DIR}/file_io.cpp
+    ${FASTLOG_PLATFORM_DIR}/dir_scan.cpp
+    ${FASTLOG_PLATFORM_DIR}/system.cpp
 )
 
 target_include_directories(fastlog PRIVATE src)
 target_link_libraries(fastlog PRIVATE Threads::Threads)
 
-# Windows braucht wininet für Update-Check
 if(WIN32)
+    # wininet: update check; shell32: CommandLineToArgvW
     target_link_libraries(fastlog PRIVATE wininet shell32)
 endif()
 

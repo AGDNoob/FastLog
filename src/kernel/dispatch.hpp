@@ -5,79 +5,45 @@
 #include "sse2.hpp"
 #include "types.hpp"
 
+#include <cpuid.h>
 #include <cstdlib>
 #include <cstring>
-
-#ifdef _WIN32
-    #include <intrin.h>
-#endif
+#include <immintrin.h>
 
 namespace fastlog::kernel {
 
-// CPU feature detection: same logic that lived in the pre-rewrite
-// simd.hpp, moved here. simd.hpp itself is gone -- everything that used
-// it now goes through this dispatcher.
+// CPU feature detection, one implementation for every OS: GCC's <cpuid.h>
+// works the same on MinGW and Linux.
 //
-// cpu_supports_sse2/avx2 are deliberately NOT hidden in a `detail`
-// namespace: "can this machine actually run kernel X" is a legitimate
-// query in its own right (tests/test_fastlog.cpp uses it to decide which
-// kernels it can safely exercise directly, and it is the natural building
-// block for a future `--version`-style diagnostic).
+// cpu_supports_sse2/avx2 are deliberately public: tests/test_fastlog.cpp
+// uses them to decide which kernels it can safely run on this machine.
 
-#ifdef _WIN32
-// Needs its own __attribute__((target("xsave"))) function: calling
-// _xgetbv from a plain (non-targeted) function fails to compile ("target
-// specific option mismatch"), the same reason hsum_avx2 etc. are pulled
-// out of their callers instead of inlined.
+// Needs its own target("xsave") function: _xgetbv from a non-targeted
+// function fails to compile ("target specific option mismatch").
 __attribute__((target("xsave")))
 inline unsigned long long read_xcr0() noexcept {
     return _xgetbv(0);
 }
-#endif
 
 inline bool cpu_supports_sse2() noexcept {
-#ifdef _WIN32
-    // Effectively guaranteed on x86-64 (part of the baseline ABI), but
-    // checked explicitly rather than assumed.
-    int info[4];
-    __cpuid(info, 1);
-    return (info[3] & (1 << 26)) != 0;
-#else
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("sse2");
-#endif
+    // Part of the x86-64 baseline, but checked rather than assumed.
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    return (d & bit_SSE2) != 0;
 }
 
-// CPUID leaf 7 EBX bit 5 only says the CPU implements AVX2; it says
-// nothing about whether the OS enabled the extended register state AVX2
-// needs. Executing an AVX2 instruction when the OS hasn't done that
-// raises #UD, not a graceful fallback. Two prerequisites, per the
-// Intel/AMD manuals: CPUID.1:ECX.OSXSAVE (bit 27), and XGETBV(XCR0) bits
-// 1 (SSE) + 2 (AVX) both set. The Linux path doesn't need this --
-// __builtin_cpu_supports("avx2") goes through glibc's own detection,
-// which already accounts for OS support.
+// CPUID leaf 7 EBX bit 5 only says the CPU implements AVX2, not that
+// the OS saves/restores the YMM registers. Executing AVX2 without OS
+// support raises #UD (crash), not a graceful fallback. Prerequisites per
+// the Intel/AMD manuals: CPUID.1:ECX.OSXSAVE and AVX, and XCR0 bits 1
+// (SSE) + 2 (AVX) set. Checked explicitly on every OS.
 inline bool cpu_supports_avx2() noexcept {
-#ifdef _WIN32
-    int info[4];
-    __cpuid(info, 0);
-    if (info[0] < 1) return false;
-
-    __cpuid(info, 1);
-    bool osxsave = (info[2] & (1 << 27)) != 0;
-    bool has_avx = (info[2] & (1 << 28)) != 0;
-    if (!osxsave || !has_avx) return false;
-
-    unsigned long long xcr0 = read_xcr0();
-    if ((xcr0 & 0x6) != 0x6) return false;
-
-    __cpuid(info, 0);
-    if (info[0] < 7) return false;
-    __cpuidex(info, 7, 0);
-    return (info[1] & (1 << 5)) != 0; // AVX2 = EBX bit 5
-#else
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2");
-#endif
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    if (!(c & bit_OSXSAVE) || !(c & bit_AVX)) return false;
+    if ((read_xcr0() & 0x6) != 0x6) return false;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    return (b & bit_AVX2) != 0;
 }
 
 namespace detail {

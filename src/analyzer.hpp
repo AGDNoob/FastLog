@@ -43,11 +43,6 @@ public:
                                                     ThreadPool& pool);
 
     static AggregateStats aggregate(const std::vector<FileStats>& file_stats) noexcept;
-
-    // Windows: absolute, normalized, "\\?\"-prefixed form of `p`, so paths
-    // longer than MAX_PATH (260 chars) -- common in deep log trees -- can
-    // be opened and enumerated. Elsewhere: returns `p` unchanged.
-    static std::filesystem::path native_long_path(const std::filesystem::path& p);
 };
 
 } // namespace fastlog

@@ -1,4 +1,5 @@
 #include "analyzer.hpp"
+#include "platform/platform.hpp"
 #include "pool.hpp"
 #include <iostream>
 #include <iomanip>
@@ -9,13 +10,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #include <windows.h>
-    #include <wininet.h>
-    #include <shellapi.h>
-#endif
 
 using namespace fastlog;
 
@@ -106,62 +100,14 @@ void print_version() {
               << "https://github.com/" << GITHUB_REPO << "\n";
 }
 
-#ifdef _WIN32
-// Holt die neueste Version von GitHub API - returns empty string bei Fehler
-std::string fetch_latest_version() {
-    HINTERNET hInternet = InternetOpenA("FastLog", INTERNET_OPEN_TYPE_DIRECT, nullptr, nullptr, 0);
-    if (!hInternet) return "";
-    
-    std::string url = "https://api.github.com/repos/";
-    url += GITHUB_REPO;
-    url += "/releases/latest";
-    
-    HINTERNET hConnect = InternetOpenUrlA(hInternet, url.c_str(), 
-        "Accept: application/vnd.github.v3+json\r\nUser-Agent: FastLog\r\n", -1,
-        INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD, 0);
-    
-    if (!hConnect) {
-        InternetCloseHandle(hInternet);
-        return "";
-    }
-    
-    char buffer[4096];
-    DWORD bytesRead;
-    std::string response;
-    
-    while (InternetReadFile(hConnect, buffer, sizeof(buffer) - 1, &bytesRead) && bytesRead > 0) {
-        buffer[bytesRead] = '\0';
-        response += buffer;
-    }
-    
-    InternetCloseHandle(hConnect);
-    InternetCloseHandle(hInternet);
-    
-    // Simpel "tag_name" parsen - kein JSON lib nötig
-    size_t pos = response.find("\"tag_name\"");
-    if (pos == std::string::npos) return "";
-    
-    pos = response.find("\"", pos + 10);
-    if (pos == std::string::npos) return "";
-    
-    size_t end = response.find("\"", pos + 1);
-    if (end == std::string::npos) return "";
-    
-    std::string tag = response.substr(pos + 1, end - pos - 1);
-    // "v1.0.0" -> "1.0.0"
-    if (!tag.empty() && tag[0] == 'v') tag = tag.substr(1);
-    return tag;
-}
-
 void check_update() {
     std::cout << "Checking for updates...\n";
-    std::string latest = fetch_latest_version();
-    
+    const std::string latest = platform::fetch_latest_version(GITHUB_REPO);
     if (latest.empty()) {
-        std::cerr << "Could not check for updates. Check your internet connection.\n";
+        std::cerr << "Could not check for updates. Check your internet connection.\n"
+                  << "Releases: https://github.com/" << GITHUB_REPO << "/releases/latest\n";
         return;
     }
-    
     if (latest == VERSION) {
         std::cout << "You're running the latest version (v" << VERSION << ")\n";
     } else {
@@ -169,11 +115,6 @@ void check_update() {
                   << "Download: https://github.com/" << GITHUB_REPO << "/releases/latest\n";
     }
 }
-#else
-void check_update() {
-    std::cout << "Update check: https://github.com/" << GITHUB_REPO << "/releases/latest\n";
-}
-#endif
 
 namespace {
 
@@ -191,30 +132,6 @@ void print_usage(std::ostream& os) {
        << "  -v, --version    Show version info\n"
        << "  --update         Check for updates\n"
        << "  --               Treat all following arguments as paths\n";
-}
-
-// Command line as UTF-8 strings. On Windows, argv is in the ANSI code
-// page, which can't represent e.g. CJK folder names on a Western system --
-// such a path couldn't even be passed in. Take the wide command line
-// instead and convert it.
-std::vector<std::string> utf8_args(int argc, char* argv[]) {
-    std::vector<std::string> args;
-#ifdef _WIN32
-    int wargc = 0;
-    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
-        for (int i = 1; i < wargc; ++i) {
-            const std::wstring w(wargv[i]);
-            int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-            std::string s(static_cast<size_t>(n), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-            args.push_back(std::move(s));
-        }
-        LocalFree(wargv);
-        return args;
-    }
-#endif
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
-    return args;
 }
 
 std::filesystem::path path_from_utf8(const std::string& s) {
@@ -237,15 +154,12 @@ bool parse_threads(const std::string& value, unsigned& out) {
 
 int main(int argc, char* argv[]) {
     std::ios::sync_with_stdio(false);
-#ifdef _WIN32
-    // File names are printed as UTF-8; make the console interpret them so.
-    SetConsoleOutputCP(CP_UTF8);
-#endif
+    platform::init_console();
 
     // ---- Argument parsing: flags anywhere, several paths, "--" ends flags,
     // unknown flags are an error (they used to be silently ignored,
     // so a typo like "--flta" quietly did a full recursive scan).
-    const std::vector<std::string> args = utf8_args(argc, argv);
+    const std::vector<std::string> args = platform::utf8_args(argc, argv);
     bool recursive = true;
     bool show_time = false;
     unsigned requested_threads = 0; // 0 = hardware_concurrency()
