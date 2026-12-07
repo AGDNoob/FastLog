@@ -58,8 +58,13 @@ struct FileStats {
     Encoding encoding = Encoding::ASCII;
     Status status = Status::Ok;
     std::string error_message; // populated iff status != Ok
-    std::string path_utf8;      // full path as opened (for reading lines back)
+    std::string path_utf8;      // full path as read (for reading lines back): for a
+                                // .gz file, its decompressed copy in the temp directory
+    std::string source_path_utf8; // the path as given / listed
+    uint64_t compressed_bytes = 0; // size of the .gz file (0: not compressed)
     uint64_t data_start = 0;    // first byte after the BOM
+    bool byte_stats = true;     // false: only lines were inspected (fast search),
+                                // the byte statistics in `stats` are not filled in
     inspect::Result insights;   // levels, keywords, matches (if inspected)
 
     bool ok() const noexcept { return status == Status::Ok; }

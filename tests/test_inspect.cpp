@@ -312,6 +312,9 @@ void test_streaming_invariance() {
         std::vector<Result> parts;
         for (size_t i = 0; i + 1 < cuts.size(); ++i) {
             ChunkInspector ci(q, text.size());
+            // Like the analyzer: the lines before the chunk set up the entry
+            // (a chunk may start inside a stack trace).
+            if (cuts[i] > 0) ci.seed(text.data(), cuts[i], true);
             ci.feed(text.data() + cuts[i], cuts[i + 1] - cuts[i], cuts[i]);
             ci.finish();
             parts.push_back(std::move(ci.result()));

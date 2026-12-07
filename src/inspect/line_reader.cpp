@@ -1,6 +1,7 @@
 #include "line_reader.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace fastlog::inspect {
 
@@ -50,9 +51,9 @@ bool LineReader::open(const std::filesystem::path& path, SourceEncoding enc, uin
 int LineReader::byte_at(uint64_t pos) {
     if (pos >= size_) return -1;
     if (pos < win_off_ || pos >= win_off_ + win_len_) {
-        // Center-ish: reading backwards (prev_line_start) shouldn't refill
-        // on every step.
-        uint64_t start = pos >= kWindowBytes / 2 ? pos - kWindowBytes / 2 : 0;
+        // Mostly ahead of pos (lines are read forwards), some behind for
+        // prev_line_start.
+        uint64_t start = pos >= kWindowBytes / 8 ? pos - kWindowBytes / 8 : 0;
         start -= start % 2; // keep UTF-16 units aligned (data starts at an even offset)
         win_off_ = start;
         win_len_ = f_.read_at(start, win_.data(), static_cast<size_t>(std::min<uint64_t>(kWindowBytes, size_ - start)));
@@ -67,20 +68,62 @@ uint32_t LineReader::unit_at(uint64_t pos) {
     return enc_ == SourceEncoding::Utf16BE ? (uint32_t(a) << 8 | uint32_t(b)) : (uint32_t(b) << 8 | uint32_t(a));
 }
 
+namespace {
+
+bool valid_utf8(const std::string& s) noexcept {
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t n = s.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned c = p[i];
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t len;
+        uint32_t min;
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; min = 0x80; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; min = 0x800; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; min = 0x10000; }
+        else return false;
+        if (i + len > n) return false;
+        uint32_t cp = c & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+            cp = cp << 6 | (p[i + k] & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000)) return false;
+        i += len;
+    }
+    return true;
+}
+
+} // namespace
+
 std::string LineReader::text_at(uint64_t offset, size_t max_source_bytes, bool* truncated) {
     std::string s;
     if (truncated) *truncated = false;
     const uint64_t limit = std::min<uint64_t>(size_, offset + max_source_bytes);
     if (unit_ == 1) {
+        // Whole runs out of the window at a time.
         uint64_t pos = offset;
-        for (; pos < limit; ++pos) {
-            const int c = byte_at(pos);
-            if (c < 0 || c == '\n') break;
-            if (enc_ == SourceEncoding::EightBit && c >= 0x80) {
-                append_utf8(s, cp1252_to_unicode(static_cast<unsigned char>(c)));
+        while (pos < limit) {
+            if (byte_at(pos) < 0) break; // loads the window holding pos
+            const size_t at = static_cast<size_t>(pos - win_off_);
+            const size_t avail = static_cast<size_t>(std::min<uint64_t>(win_len_ - at, limit - pos));
+            const char* b = win_.data() + at;
+            const void* nl = std::memchr(b, '\n', avail);
+            const size_t k = nl ? static_cast<size_t>(static_cast<const char*>(nl) - b) : avail;
+            if (enc_ == SourceEncoding::EightBit) {
+                for (size_t i = 0; i < k; ++i) {
+                    const unsigned char c = static_cast<unsigned char>(b[i]);
+                    if (c >= 0x80) append_utf8(s, cp1252_to_unicode(c));
+                    else s += static_cast<char>(c);
+                }
             } else {
-                s += static_cast<char>(c);
+                s.append(b, k);
             }
+            pos += k;
+            if (nl) break;
         }
         if (pos == limit && limit < size_ && byte_at(pos) != '\n' && truncated) *truncated = true;
     } else {
@@ -104,6 +147,15 @@ std::string LineReader::text_at(uint64_t offset, size_t max_source_bytes, bool* 
         }
         if (high) append_utf8(s, 0xFFFD);
         if (pos >= limit && pos + 1 < size_ && unit_at(pos) != '\n' && truncated) *truncated = true;
+    }
+    if (enc_ == SourceEncoding::Auto && !valid_utf8(s)) {
+        std::string t;
+        t.reserve(s.size() + 16);
+        for (unsigned char c : s) {
+            if (c >= 0x80) append_utf8(t, cp1252_to_unicode(c));
+            else t += static_cast<char>(c);
+        }
+        s.swap(t);
     }
     if (!s.empty() && s.back() == '\r') s.pop_back();
     return s;

@@ -336,6 +336,36 @@ void up(Canvas& c, const Rect& r, Color col) {
     c.line(r.x + 12.5f * s, r.y + 8 * s, r.x + 8 * s, r.y + 3.5f * s, 1.6f * s, col);
 }
 
+// Arrow down into a tray.
+void save(Canvas& c, const Rect& r, Color col) {
+    const float s = r.w / 16.0f;
+    c.line(r.x + 8 * s, r.y + 2 * s, r.x + 8 * s, r.y + 10 * s, 1.6f * s, col);
+    c.line(r.x + 4.5f * s, r.y + 6.5f * s, r.x + 8 * s, r.y + 10 * s, 1.6f * s, col);
+    c.line(r.x + 11.5f * s, r.y + 6.5f * s, r.x + 8 * s, r.y + 10 * s, 1.6f * s, col);
+    c.line(r.x + 2.5f * s, r.y + 10.5f * s, r.x + 2.5f * s, r.y + 13.5f * s, 1.4f * s, col);
+    c.line(r.x + 2.5f * s, r.y + 13.5f * s, r.x + 13.5f * s, r.y + 13.5f * s, 1.4f * s, col);
+    c.line(r.x + 13.5f * s, r.y + 13.5f * s, r.x + 13.5f * s, r.y + 10.5f * s, 1.4f * s, col);
+}
+
+// Ribbon with a notch.
+void bookmark(Canvas& c, const Rect& r, Color col) {
+    const float s = r.w / 16.0f;
+    const float x0 = r.x + 4 * s, x1 = r.x + 12 * s, y0 = r.y + 2 * s, y1 = r.y + 14 * s, ym = r.y + 10.5f * s;
+    c.fill_triangle(x0, y0, x1, y0, x1, y1, col);
+    c.fill_triangle(x0, y0, x1, y1, r.x + 8 * s, ym, col);
+    c.fill_triangle(x0, y0, r.x + 8 * s, ym, x0, y1, col);
+}
+
+// Dot with two waves: "live".
+void live(Canvas& c, const Rect& r, Color col) {
+    const float s = r.w / 16.0f;
+    c.fill_circle(r.x + 8 * s, r.y + 8 * s, 2 * s, col);
+    c.line(r.x + 4.5f * s, r.y + 4.5f * s, r.x + 3 * s, r.y + 8 * s, 1.3f * s, col);
+    c.line(r.x + 3 * s, r.y + 8 * s, r.x + 4.5f * s, r.y + 11.5f * s, 1.3f * s, col);
+    c.line(r.x + 11.5f * s, r.y + 4.5f * s, r.x + 13 * s, r.y + 8 * s, 1.3f * s, col);
+    c.line(r.x + 13 * s, r.y + 8 * s, r.x + 11.5f * s, r.y + 11.5f * s, 1.3f * s, col);
+}
+
 void warning(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
     c.fill_triangle(r.x + 8 * s, r.y + 1.5f * s, r.x + 15 * s, r.y + 14 * s, r.x + 1 * s, r.y + 14 * s, col);

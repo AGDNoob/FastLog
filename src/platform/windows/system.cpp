@@ -59,35 +59,63 @@ std::filesystem::path native_path(const std::filesystem::path& p) {
     return std::filesystem::path(L"\\\\?\\" + w);
 }
 
-std::string fetch_latest_version(const char* github_repo) {
+bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error) {
     // PRECONFIG honors the user's proxy settings (DIRECT ignored them).
     HINTERNET inet = InternetOpenA("FastLog", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!inet) return "";
+    if (!inet) {
+        error = "WinINet is not available";
+        return false;
+    }
+    DWORD timeout = 10000;
+    InternetSetOptionA(inet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
+    InternetSetOptionA(inet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
+    InternetSetOptionA(inet, INTERNET_OPTION_SEND_TIMEOUT, &timeout, sizeof(timeout));
     const std::string url = std::string("https://api.github.com/repos/") + github_repo + "/releases/latest";
     HINTERNET conn = InternetOpenUrlA(inet, url.c_str(),
-                                      "Accept: application/vnd.github.v3+json\r\nUser-Agent: FastLog\r\n",
-                                      static_cast<DWORD>(-1), INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD, 0);
+                                      "Accept: application/vnd.github+json\r\nUser-Agent: FastLog\r\n",
+                                      static_cast<DWORD>(-1),
+                                      INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_COOKIES, 0);
     if (!conn) {
+        const DWORD e = GetLastError();
         InternetCloseHandle(inet);
-        return "";
+        error = e == ERROR_INTERNET_TIMEOUT ? "no answer from GitHub within 10 s"
+                                            : "no connection to api.github.com (error " + std::to_string(e) + ")";
+        return false;
     }
+    DWORD status = 0, len = sizeof(status);
+    HttpQueryInfoA(conn, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &len, nullptr);
     std::string response;
     char buffer[4096];
     DWORD got = 0;
-    while (InternetReadFile(conn, buffer, sizeof(buffer), &got) && got > 0) response.append(buffer, got);
+    while (InternetReadFile(conn, buffer, sizeof(buffer), &got) && got > 0 && response.size() < (1u << 20)) {
+        response.append(buffer, got);
+    }
     InternetCloseHandle(conn);
     InternetCloseHandle(inet);
-
+    if (status == 404) {
+        error = "no release has been published yet";
+        return false;
+    }
+    if (status == 403 || status == 429) {
+        error = "GitHub refused the request (rate limit, HTTP " + std::to_string(status) + "); try again later";
+        return false;
+    }
+    if (status != 200) {
+        error = "GitHub answered HTTP " + std::to_string(status);
+        return false;
+    }
     // Minimal "tag_name" extraction -- no JSON library needed.
     size_t pos = response.find("\"tag_name\"");
-    if (pos == std::string::npos) return "";
-    pos = response.find('"', pos + 10);
-    if (pos == std::string::npos) return "";
-    const size_t end = response.find('"', pos + 1);
-    if (end == std::string::npos) return "";
-    std::string tag = response.substr(pos + 1, end - pos - 1);
-    if (!tag.empty() && tag[0] == 'v') tag.erase(0, 1);
-    return tag;
+    if (pos != std::string::npos) pos = response.find(':', pos);
+    if (pos != std::string::npos) pos = response.find('"', pos);
+    const size_t end = pos == std::string::npos ? pos : response.find('"', pos + 1);
+    if (end == std::string::npos) {
+        error = "unexpected answer from GitHub";
+        return false;
+    }
+    version = response.substr(pos + 1, end - pos - 1);
+    if (!version.empty() && (version[0] == 'v' || version[0] == 'V')) version.erase(0, 1);
+    return !version.empty();
 }
 
 } // namespace fastlog::platform

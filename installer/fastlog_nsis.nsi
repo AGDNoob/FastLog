@@ -9,7 +9,7 @@
 ; Metadata
 ; ============================================================================
 !define PRODUCT_NAME "FastLog"
-!define PRODUCT_VERSION "1.1.0"
+!define PRODUCT_VERSION "1.2.0"
 !define PRODUCT_PUBLISHER "AGDNoob"
 !define PRODUCT_WEB_SITE "https://github.com/AGDNoob/fastlog"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\fastlog.exe"

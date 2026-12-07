@@ -49,6 +49,10 @@ public:
     // that gets truncated underneath us.
     size_t read_at(uint64_t offset, char* buf, size_t len) noexcept;
 
+    // Size on disk now (the file may have grown since open); size() is
+    // updated too. Used to follow growing logs.
+    uint64_t refresh_size() noexcept;
+
     unsigned long error() const noexcept { return error_; }
     std::string describe_error() const;
     void close() noexcept;
@@ -58,6 +62,29 @@ private:
     uint64_t size_ = 0;
     unsigned long error_ = 0;
 };
+
+// Write-only file (decompressed .gz input, exports). Not copyable.
+class OutputFile {
+public:
+    OutputFile() = default;
+    ~OutputFile() { close(); }
+    OutputFile(const OutputFile&) = delete;
+    OutputFile& operator=(const OutputFile&) = delete;
+
+    bool create(const std::filesystem::path& path); // creates or truncates
+    bool write(const char* p, size_t n) noexcept;
+    bool close() noexcept; // false if a write failed
+    std::string describe_error() const;
+
+private:
+    intptr_t native_ = -1;
+    unsigned long error_ = 0;
+};
+
+// A new, unique file name in the system's temp directory ("fastlog-...").
+std::filesystem::path make_temp_path(const std::string& suffix);
+
+void sleep_ms(unsigned ms);
 
 // Lists the text files under `dir` (see is_text_file_name). Display names
 // are paths relative to `dir`, prefixed with `display_prefix`. Never
@@ -81,8 +108,10 @@ bool stdout_supports_color();
 // from the wide command line, since argv is limited to the ANSI code page.
 std::vector<std::string> utf8_args(int argc, char* argv[]);
 
-// Latest released version from GitHub ("1.2.3"), or "" if unavailable.
-std::string fetch_latest_version(const char* github_repo);
+// Latest released version on GitHub ("1.2.3", without a leading "v").
+// false + a reason (no connection, no release yet, rate limit, ...) if it
+// can't be found out. Gives up after about 10 seconds.
+bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error);
 
 } // namespace platform
 

@@ -88,6 +88,7 @@ struct Args {
     std::string screenshot, write_icon, search, browser;
     int width = 1440, height = 900, scale = 100, filter = -1, threads = 0;
     long long select = -1;
+    bool regex = false, bookmark = false, export_lines = false;
 };
 
 bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err) {
@@ -132,6 +133,12 @@ bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err)
             const char* v = value("--search");
             if (!v) return false;
             a.search = v;
+        } else if (s == "--regex") {
+            a.regex = true;
+        } else if (s == "--export") {
+            a.export_lines = true; // save the shown lines, print where
+        } else if (s == "--bookmark") {
+            a.bookmark = true; // bookmark the --select row
         } else if (s == "--filter") {
             const char* v = value("--filter");
             if (!v || !parse_int(v, a.filter) || a.filter > 2) {
@@ -177,12 +184,15 @@ int run_screenshot(const Args& a) {
         app.open(a.paths);
         app.wait_idle();
         if (a.filter >= 0) app.set_level_filter(a.filter);
+        if (a.regex) app.set_regex(true);
         if (!a.search.empty()) app.set_search(a.search);
         app.wait_idle();
     }
     // first frame lays out (rows per page etc.), the second uses it
     app.frame(canvas, in, a.scale);
     if (a.select >= 0) app.select_row(a.select);
+    if (a.select >= 0 && a.bookmark) app.bookmark_selected();
+    if (a.export_lines) std::printf("%s\n", app.export_shown().c_str());
     if (!a.browser.empty()) app.show_browser(a.browser);
     app.frame(canvas, in, a.scale);
     app.frame(canvas, in, a.scale);
@@ -234,7 +244,7 @@ int run_window(const Args& a) {
     };
     for (;;) {
         events.clear();
-        const int timeout = redraw ? 0 : app.needs_tick() ? 50 : -1;
+        const int timeout = redraw ? 0 : app.tick_ms();
         if (!win->wait(events, timeout)) break;
         bool closed = false;
         // input for this frame

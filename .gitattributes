@@ -1,3 +1,6 @@
 # Test fixtures are exact byte sequences (BOMs, UTF-16, Latin-1, specific line
 # endings): never let git convert them.
 tests/fixtures/** -text
+
+# Shell scripts must keep LF line endings, also in a Windows checkout.
+*.sh text eol=lf

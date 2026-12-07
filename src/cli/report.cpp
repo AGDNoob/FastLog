@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <memory>
 
 namespace fastlog::cli {
 
@@ -48,6 +49,10 @@ std::string pad_right(const std::string& s, size_t w) {
 }
 
 inspect::SourceEncoding source_encoding(const FileStats& s) {
+    // A search skips the encoding check: decide line by line.
+    if (!s.byte_stats && s.encoding != FileStats::Encoding::UTF16LE && s.encoding != FileStats::Encoding::UTF16BE) {
+        return s.has_bom ? inspect::SourceEncoding::Utf8 : inspect::SourceEncoding::Auto;
+    }
     switch (s.encoding) {
         case FileStats::Encoding::UTF16LE: return inspect::SourceEncoding::Utf16LE;
         case FileStats::Encoding::UTF16BE: return inspect::SourceEncoding::Utf16BE;
@@ -67,52 +72,11 @@ void print_top_delimiters(Out& out, const std::array<uint64_t, 7>& counts) {
 }
 
 // ---------------------------------------------------------------------------
-// Highlighting search hits in a printed line
+// One printed line
 // ---------------------------------------------------------------------------
 
-inline unsigned char up(unsigned char c) { return inspect::ascii_upper(c); }
-inline bool word_byte(unsigned char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
-}
-
-std::vector<std::pair<size_t, size_t>> find_hits(const std::string& text, const Config& cfg) {
-    std::vector<std::pair<size_t, size_t>> hits;
-    for (const std::string& pat : cfg.search) {
-        if (pat.empty() || pat.size() > text.size()) continue;
-        bool cs = cfg.case_mode == inspect::CaseMode::Sensitive;
-        if (cfg.case_mode == inspect::CaseMode::Smart) {
-            for (char c : pat) cs |= (c >= 'A' && c <= 'Z');
-        }
-        for (size_t i = 0; i + pat.size() <= text.size(); ++i) {
-            bool eq = true;
-            for (size_t k = 0; k < pat.size() && eq; ++k) {
-                const auto a = static_cast<unsigned char>(text[i + k]), b = static_cast<unsigned char>(pat[k]);
-                eq = cs ? a == b : up(a) == up(b);
-            }
-            if (!eq) continue;
-            if (cfg.whole_word) {
-                const bool l = i == 0 || !word_byte(static_cast<unsigned char>(text[i - 1]));
-                const bool r = i + pat.size() == text.size() || !word_byte(static_cast<unsigned char>(text[i + pat.size()]));
-                if (!l || !r) continue;
-            }
-            hits.push_back({i, i + pat.size()});
-        }
-    }
-    std::sort(hits.begin(), hits.end());
-    // merge overlaps
-    std::vector<std::pair<size_t, size_t>> merged;
-    for (const auto& h : hits) {
-        if (!merged.empty() && h.first <= merged.back().second) {
-            merged.back().second = std::max(merged.back().second, h.second);
-        } else {
-            merged.push_back(h);
-        }
-    }
-    return merged;
-}
-
-void print_line(Out& out, const Config& cfg, const std::string& file, uint64_t line_no, char sep, Level level,
-                const std::string& text, bool truncated, bool is_match) {
+void print_prefix(Out& out, const Config& cfg, const std::string& file, uint64_t line_no, char sep, Level level,
+                  bool is_match) {
     if (cfg.multi_file) {
         if (cfg.color) out << kFileColor << file << kReset << kSepColor << sep << kReset;
         else out << file << sep;
@@ -124,9 +88,27 @@ void print_line(Out& out, const Config& cfg, const std::string& file, uint64_t l
     } else {
         out << num << sep;
     }
-    if (cfg.color && is_match && !cfg.search.empty()) {
+}
+
+// `hl` (only for matches): highlights the search hits, or with -o prints
+// only them, one per line.
+void print_line(Out& out, const Config& cfg, const std::string& file, uint64_t line_no, char sep, Level level,
+                const std::string& text, bool truncated, bool is_match, inspect::Highlighter* hl) {
+    if (cfg.only_matching) {
+        if (!is_match || !hl) return;
+        for (const auto& h : hl->spans(text.data(), text.size())) {
+            print_prefix(out, cfg, file, line_no, sep, level, true);
+            if (cfg.color) out << kHitColor;
+            out << std::string_view(text).substr(h.first, h.second - h.first);
+            if (cfg.color) out << kReset;
+            out << '\n';
+        }
+        return;
+    }
+    print_prefix(out, cfg, file, line_no, sep, level, is_match);
+    if (cfg.color && is_match && hl) {
         size_t at = 0;
-        for (const auto& h : find_hits(text, cfg)) {
+        for (const auto& h : hl->spans(text.data(), text.size())) {
             out << std::string_view(text).substr(at, h.first - at) << kHitColor
                 << std::string_view(text).substr(h.first, h.second - h.first) << kReset;
             at = h.second;
@@ -250,7 +232,12 @@ void print_stats(Out& out, const FileStats& s) {
     if (s.insights.enabled) {
         out << "errors=" << format_number(s.insights.errors()) << "\n"
             << "warnings=" << format_number(s.insights.warnings()) << "\n";
+        if (s.insights.time_first != inspect::kNoTime) {
+            out << "time_range=" << inspect::format_time(s.insights.time_first) << " .. "
+                << inspect::format_time(s.insights.time_last) << "\n";
+        }
     }
+    if (s.compressed_bytes) out << "compressed=gzip, " << format_bytes(s.compressed_bytes) << "\n";
 }
 
 void print_aggregate(Out& out, const std::vector<FileStats>& files) {
@@ -290,6 +277,8 @@ void print_lines(Out& out, const FileStats& s, const Config& cfg) {
         std::fprintf(stderr, "%s: %s\n", s.filename.c_str(), rd.describe_error().c_str());
         return;
     }
+    std::unique_ptr<inspect::Highlighter> hl;
+    if (cfg.query && cfg.query->has_text_criteria()) hl = std::make_unique<inspect::Highlighter>(*cfg.query);
     const bool context = cfg.before || cfg.after;
     uint64_t last_printed = 0; // line number; 0 = nothing yet
     const size_t n = static_cast<size_t>(std::min<uint64_t>(matches.size(), cfg.max_count));
@@ -314,11 +303,11 @@ void print_lines(Out& out, const FileStats& s, const Config& cfg) {
         for (const auto& [line, o] : pre) {
             bool tr = false;
             std::string t = rd.text_at(o, 64 * 1024, &tr);
-            print_line(out, cfg, s.filename, line, '-', Level::None, t, tr, false);
+            print_line(out, cfg, s.filename, line, '-', Level::None, t, tr, false, nullptr);
         }
         bool tr = false;
         std::string t = rd.text_at(m.offset, 64 * 1024, &tr);
-        print_line(out, cfg, s.filename, m.line, ':', m.level, t, tr, true);
+        print_line(out, cfg, s.filename, m.line, ':', m.level, t, tr, true, hl.get());
         last_printed = m.line;
 
         // Lines after, until the next match takes over.
@@ -329,9 +318,49 @@ void print_lines(Out& out, const FileStats& s, const Config& cfg) {
             off = rd.next_line_start(off);
             if (off == inspect::LineReader::kNone) break;
             std::string ct = rd.text_at(off, 64 * 1024, &tr);
-            print_line(out, cfg, s.filename, m.line + k, '-', Level::None, ct, tr, false);
+            print_line(out, cfg, s.filename, m.line + k, '-', Level::None, ct, tr, false, nullptr);
             last_printed = m.line + k;
         }
+    }
+}
+
+void print_merged(Out& out, const std::vector<FileStats>& files, const Config& cfg) {
+    struct Item {
+        int64_t time;
+        size_t file;
+        size_t match;
+    };
+    std::vector<Item> items;
+    for (size_t f = 0; f < files.size(); ++f) {
+        const auto& ms = files[f].insights.matches;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(ms.size(), cfg.max_count));
+        int64_t last = inspect::kNoTime;
+        for (size_t i = 0; i < n; ++i) {
+            // A line without a timestamp stays right after the one above it.
+            if (ms[i].time != inspect::kNoTime) last = ms[i].time;
+            items.push_back({last, f, i});
+        }
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.time < b.time; });
+    std::vector<std::unique_ptr<inspect::LineReader>> readers(files.size());
+    std::unique_ptr<inspect::Highlighter> hl;
+    if (cfg.query && cfg.query->has_text_criteria()) hl = std::make_unique<inspect::Highlighter>(*cfg.query);
+    Config c = cfg;
+    c.multi_file = true;
+    for (const Item& it : items) {
+        const FileStats& s = files[it.file];
+        auto& rd = readers[it.file];
+        if (!rd) {
+            rd = std::make_unique<inspect::LineReader>();
+            if (!rd->open(std::filesystem::u8path(s.path_utf8), source_encoding(s), s.data_start)) {
+                std::fprintf(stderr, "%s: %s\n", s.filename.c_str(), rd->describe_error().c_str());
+                continue;
+            }
+        }
+        const inspect::Match& m = s.insights.matches[it.match];
+        bool tr = false;
+        const std::string t = rd->text_at(m.offset, 64 * 1024, &tr);
+        print_line(out, c, s.filename, m.line, ':', m.level, t, tr, true, hl.get());
     }
 }
 
@@ -340,6 +369,15 @@ void print_lines(Out& out, const FileStats& s, const Config& cfg) {
 // ===========================================================================
 
 namespace {
+
+std::string format_duration(int64_t ms) {
+    if (ms < 1000) return std::to_string(std::max<int64_t>(ms, 1)) + " ms";
+    const double s = static_cast<double>(ms) / 1000.0;
+    if (s < 120) return fixed(s, s < 10 ? 1 : 0) + " s";
+    if (s < 7200) return fixed(s / 60, 0) + " min";
+    if (s < 172800) return fixed(s / 3600, s < 36000 ? 1 : 0) + " h";
+    return fixed(s / 86400, 1) + " days";
+}
 
 void print_histogram(Out& out, const inspect::Result& r, bool color) {
     // 120 buckets -> 60 columns
@@ -370,16 +408,75 @@ void print_histogram(Out& out, const inspect::Result& r, bool color) {
     out << "|\n";
 }
 
+// Errors/warnings over the log's time span (when it has timestamps).
+bool print_time_histogram(Out& out, const inspect::Result& r, bool color) {
+    if (r.time_counts.empty() || r.time_first == inspect::kNoTime || r.time_last <= r.time_first) return false;
+    // One column covers at least one time bucket; a log spanning fewer than
+    // ten buckets gets the position histogram instead.
+    const int64_t unit = std::max<int64_t>(r.time_unit, 1);
+    const int64_t buckets = (r.time_last - r.time_first) / unit + 1;
+    if (buckets < 10) return false;
+    constexpr int kMaxCols = 60;
+    const int cols = static_cast<int>(std::min<int64_t>(buckets, kMaxCols));
+    std::array<uint64_t, kMaxCols> col{}, err{};
+    const double span = static_cast<double>(r.time_last - r.time_first) + 1;
+    for (const auto& tc : r.time_counts) {
+        const int64_t t = std::max(tc.t, r.time_first);
+        const int c = std::min(cols - 1, static_cast<int>((t - r.time_first) / span * cols));
+        col[c] += tc.errors + tc.warnings;
+        err[c] += tc.errors;
+    }
+    uint64_t peak = 0;
+    for (int c = 0; c < cols; ++c) peak = std::max(peak, col[c]);
+    if (peak == 0) return false;
+    static const char* const kBars[] = {"\xE2\x96\x81", "\xE2\x96\x82", "\xE2\x96\x83", "\xE2\x96\x84",
+                                        "\xE2\x96\x85", "\xE2\x96\x86", "\xE2\x96\x87", "\xE2\x96\x88"};
+    out << "When (errors red, warnings yellow; one column = " << format_duration(static_cast<int64_t>(span / cols))
+        << ")\n  |";
+    for (int c = 0; c < cols; ++c) {
+        if (col[c] == 0) {
+            out << ' ';
+            continue;
+        }
+        const int h = static_cast<int>((col[c] * 7 + peak - 1) / peak);
+        if (color) out << (err[c] ? "\x1b[31m" : "\x1b[33m");
+        out << kBars[std::min(h, 7)];
+        if (color) out << kReset;
+    }
+    out << "|\n";
+    const std::string a = inspect::format_time(r.time_first), b = inspect::format_time(r.time_last);
+    const size_t width = static_cast<size_t>(cols);
+    if (width >= a.size() + b.size() + 1) {
+        out << "   " << a << std::string(width - a.size() - b.size(), ' ') << b << "\n";
+    } else {
+        out << "   " << a << "  to  " << b << "\n";
+    }
+    // The busiest stretch, in words.
+    int best = 0;
+    for (int c = 1; c < cols; ++c) {
+        if (col[c] > col[best]) best = c;
+    }
+    const int64_t from = r.time_first + static_cast<int64_t>(span * best / cols);
+    out << (color ? kDim : "") << "  most problems around " << inspect::format_time(from) << " (" << format_number(col[best])
+        << " in that column)" << (color ? kReset : "") << "\n";
+    return true;
+}
+
 } // anonymous namespace
 
 void print_summary(Out& out, const FileStats& s, const Config& cfg) {
     const inspect::Result& r = s.insights;
     const bool c = cfg.color;
     out << (c ? kBold : "") << "== " << s.filename << (c ? kReset : "") << "  (" << format_bytes(s.total_bytes) << ", "
-        << format_number(s.stats.lines) << " lines, " << s.encoding_str() << ", " << s.line_ending_str() << ")\n";
+        << format_number(s.stats.lines) << " lines, " << s.encoding_str() << ", " << s.line_ending_str()
+        << (s.compressed_bytes ? ", gzip" : "") << ")\n";
+    if (r.time_first != inspect::kNoTime) {
+        out << "Time    " << inspect::format_time(r.time_first) << "  to  " << inspect::format_time(r.time_last) << "  ("
+            << format_duration(r.time_last - r.time_first) << ")\n";
+    }
 
-    out << "Levels" << (c ? kDim : "") << "  (from the level field; lines without one: from keywords)" << (c ? kReset : "")
-        << "\n";
+    out << "Levels" << (c ? kDim : "") << "  (entries; from the level field, or from keywords if there is none)"
+        << (c ? kReset : "") << "\n";
     const Level order[] = {Level::Fatal, Level::Error, Level::Warning, Level::Info, Level::Debug, Level::Trace, Level::None};
     for (Level l : order) {
         const uint64_t v = r.level_lines[static_cast<int>(l)];
@@ -388,6 +485,12 @@ void print_summary(Out& out, const FileStats& s, const Config& cfg) {
         const std::string name = l == Level::None ? "(none)" : inspect::level_name(l);
         out << "  " << (c && v ? level_color(l) : "") << pad_right(name, 7) << (c ? kReset : "")
             << pad_left(format_number(v), 14) << "  " << pad_left(fixed(pct, pct < 10 ? 2 : 1), 6) << "%\n";
+    }
+    if (r.continuation_lines) {
+        const double pct = r.lines ? 100.0 * static_cast<double>(r.continuation_lines) / static_cast<double>(r.lines) : 0.0;
+        out << "  " << pad_right("+lines", 7) << pad_left(format_number(r.continuation_lines), 14) << "  "
+            << pad_left(fixed(pct, pct < 10 ? 2 : 1), 6) << "%" << (c ? kDim : "")
+            << "  belong to the entry above them (stack traces, wrapped text)" << (c ? kReset : "") << "\n";
     }
 
     std::vector<std::pair<uint64_t, int>> kws;
@@ -403,22 +506,42 @@ void print_summary(Out& out, const FileStats& s, const Config& cfg) {
     }
 
     if (!r.groups.empty()) {
+        if (cfg.have_baseline) {
+            size_t fresh = 0;
+            uint64_t fresh_lines = 0;
+            for (const auto& g : r.groups) {
+                if (!cfg.baseline.count(g.pattern)) {
+                    ++fresh;
+                    fresh_lines += g.count;
+                }
+            }
+            out << (c && fresh ? "\x1b[1;31m" : "") << "New compared to the baseline: " << format_number(fresh)
+                << " kind(s) of error/warning, " << format_number(fresh_lines) << " entries" << (c ? kReset : "") << "\n";
+        }
         out << "Most frequent errors and warnings (numbers replaced by #)\n";
         out << (c ? kDim : "") << "  " << pad_left("count", 10) << "  level  " << pad_left("first", 10) << "  pattern"
             << (c ? kReset : "") << "\n";
-        const size_t n = std::min(cfg.top, r.groups.size());
+        // With a baseline, new kinds are listed first.
+        std::vector<const inspect::Group*> list;
+        for (const auto& g : r.groups) list.push_back(&g);
+        if (cfg.have_baseline) {
+            std::stable_partition(list.begin(), list.end(), [&](const inspect::Group* g) { return !cfg.baseline.count(g->pattern); });
+        }
+        const size_t n = std::min(cfg.top, list.size());
         for (size_t i = 0; i < n; ++i) {
-            const inspect::Group& g = r.groups[i];
+            const inspect::Group& g = *list[i];
+            const bool fresh = cfg.have_baseline && !cfg.baseline.count(g.pattern);
             out << "  " << pad_left(format_number(g.count), 10) << "  " << (c ? level_color(g.level) : "")
                 << pad_right(inspect::level_name(g.level), 5) << (c ? kReset : "") << "  "
-                << pad_left("L" + std::to_string(g.first_line), 10) << "  " << g.pattern << "\n";
+                << pad_left("L" + std::to_string(g.first_line), 10) << "  " << (fresh ? (c ? "\x1b[1;31mNEW\x1b[0m " : "NEW ") : "")
+                << g.pattern << "\n";
         }
-        if (r.groups.size() > n) {
-            out << (c ? kDim : "") << "  ... " << format_number(r.groups.size() - n)
+        if (list.size() > n) {
+            out << (c ? kDim : "") << "  ... " << format_number(list.size() - n)
                 << " more (--top N to see more)" << (c ? kReset : "") << "\n";
         }
     }
-    print_histogram(out, r, c);
+    if (!print_time_histogram(out, r, c)) print_histogram(out, r, c);
 }
 
 void print_summary_total(Out& out, const std::vector<FileStats>& files) {
@@ -459,6 +582,7 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
     out << ",\"files\":[";
     bool first_file = true;
     std::array<uint64_t, inspect::kLevelCount> total_lv{};
+    const bool levels = cfg.mode == Mode::Stats || cfg.mode == Mode::Summary;
     uint64_t total_lines = 0, total_bytes = 0, total_selected = 0, ok_files = 0;
     for (const FileStats& s : files) {
         out << (first_file ? "\n" : ",\n");
@@ -478,31 +602,44 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
         total_selected += r.selected;
         for (int i = 0; i < inspect::kLevelCount; ++i) total_lv[i] += r.level_lines[i];
 
-        out << ",\"bytes\":" << std::to_string(s.total_bytes) << ",\"lines\":" << std::to_string(s.stats.lines)
-            << ",\"empty_lines\":" << std::to_string(s.stats.empty_lines) << ",\"max_line_length\":"
-            << std::to_string(s.stats.max_line_length) << ",\"avg_line_length\":" << fixed(s.avg_line_length(), 2)
-            << ",\"encoding\":";
-        json_string(out, s.encoding_str());
-        out << ",\"line_ending\":";
-        json_string(out, s.line_ending_str());
-        out << ",\"ascii_ratio\":" << fixed(s.ascii_ratio(), 2);
+        out << ",\"bytes\":" << std::to_string(s.total_bytes) << ",\"lines\":" << std::to_string(s.stats.lines);
+        // Without byte statistics (a plain search skips them) these would be zeros.
+        if (s.byte_stats) {
+            out << ",\"empty_lines\":" << std::to_string(s.stats.empty_lines) << ",\"max_line_length\":"
+                << std::to_string(s.stats.max_line_length) << ",\"avg_line_length\":" << fixed(s.avg_line_length(), 2)
+                << ",\"encoding\":";
+            json_string(out, s.encoding_str());
+            out << ",\"line_ending\":";
+            json_string(out, s.line_ending_str());
+            out << ",\"ascii_ratio\":" << fixed(s.ascii_ratio(), 2);
+        }
+        if (s.compressed_bytes) out << ",\"compressed_bytes\":" << std::to_string(s.compressed_bytes);
         if (r.enabled) {
-            out << ",\"errors\":" << std::to_string(r.errors()) << ",\"warnings\":" << std::to_string(r.warnings())
-                << ",\"levels\":{";
-            for (int i = inspect::kLevelCount - 1; i >= 0; --i) {
-                out << "\"" << lower_level_name(static_cast<Level>(i)) << "\":" << std::to_string(r.level_lines[i])
-                    << (i ? "," : "");
+            if (r.time_first != inspect::kNoTime) {
+                out << ",\"first_time\":";
+                json_string(out, inspect::format_time(r.time_first, true));
+                out << ",\"last_time\":";
+                json_string(out, inspect::format_time(r.time_last, true));
             }
-            out << "},\"keywords\":{";
-            bool first = true;
-            for (int i = 0; i < inspect::kKeywordCount; ++i) {
-                if (!r.keyword_lines[i]) continue;
-                out << (first ? "" : ",");
-                first = false;
-                json_string(out, inspect::kKeywords[i].text);
-                out << ":" << std::to_string(r.keyword_lines[i]);
+            // A search only looks at the lines it selects: no level counts then.
+            if (levels) {
+                out << ",\"errors\":" << std::to_string(r.errors()) << ",\"warnings\":" << std::to_string(r.warnings())
+                    << ",\"continuation_lines\":" << std::to_string(r.continuation_lines) << ",\"levels\":{";
+                for (int i = inspect::kLevelCount - 1; i >= 0; --i) {
+                    out << "\"" << lower_level_name(static_cast<Level>(i)) << "\":" << std::to_string(r.level_lines[i])
+                        << (i ? "," : "");
+                }
+                out << "},\"keywords\":{";
+                bool first = true;
+                for (int i = 0; i < inspect::kKeywordCount; ++i) {
+                    if (!r.keyword_lines[i]) continue;
+                    out << (first ? "" : ",");
+                    first = false;
+                    json_string(out, inspect::kKeywords[i].text);
+                    out << ":" << std::to_string(r.keyword_lines[i]);
+                }
+                out << "}";
             }
-            out << "}";
         }
         if (cfg.mode == Mode::Lines || cfg.mode == Mode::Count || cfg.mode == Mode::Files) {
             out << ",\"matching_lines\":" << std::to_string(r.selected);
@@ -515,7 +652,13 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
             for (size_t i = 0; i < n; ++i) {
                 const inspect::Match& m = r.matches[i];
                 out << (i ? ",\n" : "\n") << "{\"line\":" << std::to_string(m.line) << ",\"level\":\""
-                    << lower_level_name(m.level) << "\",\"text\":";
+                    << lower_level_name(m.level) << "\"";
+                if (m.time != inspect::kNoTime) {
+                    out << ",\"time\":";
+                    json_string(out, inspect::format_time(m.time, true));
+                }
+                if (m.flags & inspect::kMatchContinuation) out << ",\"continuation\":true";
+                out << ",\"text\":";
                 json_string(out, readable ? rd.text_at(m.offset) : std::string());
                 out << "}";
             }
@@ -527,8 +670,9 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
             for (size_t i = 0; i < n; ++i) {
                 const inspect::Group& g = r.groups[i];
                 out << (i ? ",\n" : "\n") << "{\"count\":" << std::to_string(g.count) << ",\"level\":\""
-                    << lower_level_name(g.level) << "\",\"first_line\":" << std::to_string(g.first_line)
-                    << ",\"pattern\":";
+                    << lower_level_name(g.level) << "\",\"first_line\":" << std::to_string(g.first_line);
+                if (cfg.have_baseline) out << ",\"new\":" << (cfg.baseline.count(g.pattern) ? "false" : "true");
+                out << ",\"pattern\":";
                 json_string(out, g.pattern);
                 out << "}";
             }
@@ -536,14 +680,24 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
             for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(r.hist_errors[i]);
             out << "],\"warnings\":[";
             for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(r.hist_warnings[i]);
+            out << "]},\"timeline\":{\"unit_ms\":" << std::to_string(r.time_unit) << ",\"buckets\":[";
+            for (size_t i = 0; i < r.time_counts.size(); ++i) {
+                const auto& tc = r.time_counts[i];
+                out << (i ? "," : "") << "{\"t\":";
+                json_string(out, inspect::format_time(tc.t));
+                out << ",\"errors\":" << std::to_string(tc.errors) << ",\"warnings\":" << std::to_string(tc.warnings) << "}";
+            }
             out << "]}";
         }
         out << "}";
     }
     out << "\n],\"total\":{\"files\":" << std::to_string(ok_files) << ",\"bytes\":" << std::to_string(total_bytes)
-        << ",\"lines\":" << std::to_string(total_lines) << ",\"errors\":"
-        << std::to_string(total_lv[static_cast<int>(Level::Error)] + total_lv[static_cast<int>(Level::Fatal)])
-        << ",\"warnings\":" << std::to_string(total_lv[static_cast<int>(Level::Warning)]);
+        << ",\"lines\":" << std::to_string(total_lines);
+    if (levels) {
+        out << ",\"errors\":"
+            << std::to_string(total_lv[static_cast<int>(Level::Error)] + total_lv[static_cast<int>(Level::Fatal)])
+            << ",\"warnings\":" << std::to_string(total_lv[static_cast<int>(Level::Warning)]);
+    }
     if (cfg.mode == Mode::Lines || cfg.mode == Mode::Count || cfg.mode == Mode::Files) {
         out << ",\"matching_lines\":" << std::to_string(total_selected);
     }

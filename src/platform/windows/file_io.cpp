@@ -82,4 +82,71 @@ void InputFile::close() noexcept {
     }
 }
 
+uint64_t InputFile::refresh_size() noexcept {
+    LARGE_INTEGER sz;
+    if (native_ != -1 && GetFileSizeEx(as_handle(native_), &sz)) size_ = static_cast<uint64_t>(sz.QuadPart);
+    return size_;
+}
+
+namespace {
+std::string win32_message(unsigned long e) {
+    char buf[256];
+    const DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                                   static_cast<DWORD>(e), 0, buf, sizeof(buf), nullptr);
+    if (n == 0) return "Win32 error " + std::to_string(e);
+    std::string msg(buf, n);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' ')) msg.pop_back();
+    return msg;
+}
+} // namespace
+
+bool OutputFile::create(const std::filesystem::path& path) {
+    close();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error_ = GetLastError();
+        return false;
+    }
+    native_ = reinterpret_cast<intptr_t>(h);
+    error_ = 0;
+    return true;
+}
+
+bool OutputFile::write(const char* p, size_t n) noexcept {
+    while (n) {
+        const DWORD want = static_cast<DWORD>(n > (1u << 30) ? (1u << 30) : n);
+        DWORD done = 0;
+        if (!WriteFile(as_handle(native_), p, want, &done, nullptr) || done == 0) {
+            error_ = GetLastError();
+            return false;
+        }
+        p += done;
+        n -= done;
+    }
+    return true;
+}
+
+bool OutputFile::close() noexcept {
+    if (native_ != -1) {
+        CloseHandle(as_handle(native_));
+        native_ = -1;
+    }
+    return error_ == 0;
+}
+
+std::string OutputFile::describe_error() const { return win32_message(error_); }
+
+std::filesystem::path make_temp_path(const std::string& suffix) {
+    static LONG counter = 0;
+    wchar_t dir[MAX_PATH + 1];
+    const DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+    std::filesystem::path base = n ? std::filesystem::path(std::wstring(dir, n)) : std::filesystem::temp_directory_path();
+    const std::string name = "fastlog-" + std::to_string(GetCurrentProcessId()) + "-" +
+                             std::to_string(InterlockedIncrement(&counter)) + suffix;
+    return base / std::filesystem::u8path(name);
+}
+
+void sleep_ms(unsigned ms) { Sleep(ms); }
+
 } // namespace fastlog::platform

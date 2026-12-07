@@ -1,4 +1,5 @@
 #include "inspector.hpp"
+#include "textscan.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -15,6 +16,10 @@ constexpr size_t kMaxLineBytes = 1 << 20;
 constexpr size_t kMaxGroupsPerChunk = 20000;
 // Characters of a line that go into its group pattern.
 constexpr size_t kGroupTextBytes = 240;
+// Time buckets kept before they are made coarser (minute -> hour -> day).
+constexpr size_t kMaxTimeBuckets = 100000;
+// Criteria with more terms than this don't fit the per-line bit masks.
+constexpr size_t kMaxTerms = 64;
 
 constexpr uint32_t error_keyword_mask() {
     uint32_t m = 0;
@@ -73,6 +78,23 @@ bool is_negated(const char* p, size_t pos) noexcept {
     return false;
 }
 
+inline bool starts_with(const char* p, size_t len, const char* s) noexcept {
+    const size_t k = std::strlen(s);
+    return len >= k && std::memcmp(p, s, k) == 0;
+}
+
+// "java.io.IOException: ...", "ValueError: ...", "Exception in thread ...":
+// the last line(s) of a stack trace.
+bool exception_like(const char* p, size_t len) noexcept {
+    if (starts_with(p, len, "Exception in thread")) return true;
+    size_t i = 0;
+    while (i < len && (is_word_byte(static_cast<unsigned char>(p[i])) || p[i] == '.' || p[i] == '$')) ++i;
+    if (i == 0 || (i < len && p[i] != ':')) return false;
+    const std::string_view id(p, i);
+    return id.find("Error") != std::string_view::npos || id.find("Exception") != std::string_view::npos ||
+           id.find("Throwable") != std::string_view::npos;
+}
+
 uint64_t fnv1a(const std::string& s) noexcept {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char c : s) {
@@ -100,6 +122,67 @@ inline void put_utf8(std::string& s, uint32_t cp) {
     }
 }
 
+// Level field and keywords of a line, from the hits of level words and
+// keywords in it.
+struct LineClass {
+    Level level = Level::None;    // level field
+    bool has_field = false;
+    size_t level_pos = 0;
+    uint32_t keywords = 0;
+
+    Level keyword_level() const noexcept {
+        return keywords ? ((keywords & kErrorKeywords) ? Level::Error : Level::Warning) : Level::None;
+    }
+};
+
+void classify(const std::vector<Literal>& lits, const char* p, size_t len, const Hit* hits, size_t nhits,
+              uint32_t hit_base, LineClass& c) {
+    for (size_t i = 0; i < nhits; ++i) {
+        const size_t rel = hits[i].pos - hit_base;
+        const Literal& lit = lits[hits[i].literal];
+        const size_t wlen = lit.text.size();
+        if (rel + wlen > len) continue; // would run into the line break
+        const uint32_t idx = Query::index_of(lit.tag);
+        switch (Query::kind_of(lit.tag)) {
+            case Query::kLevelWord:
+                if (!c.has_field && rel < kLevelWindow && is_whole_word(p, len, rel, wlen) &&
+                    is_level_token(p, len, rel, wlen)) {
+                    c.level = kLevelWords[idx].level;
+                    c.has_field = true;
+                    c.level_pos = rel;
+                }
+                break;
+            case Query::kKeyword: {
+                const Keyword& k = kKeywords[idx];
+                if (k.word_start && rel > 0 && is_word_byte(static_cast<unsigned char>(p[rel - 1]))) break;
+                if (k.word_end && rel + wlen < len && is_word_byte(static_cast<unsigned char>(p[rel + wlen]))) break;
+                if (idx == 0 && is_negated(p, rel)) break; // "error"
+                c.keywords |= 1u << idx;
+                break;
+            }
+            default: break;
+        }
+    }
+}
+
+bool smart_sensitive(const std::string& s, CaseMode mode, bool is_regex) {
+    switch (mode) {
+        case CaseMode::Sensitive: return true;
+        case CaseMode::Insensitive: return false;
+        case CaseMode::Smart: break;
+    }
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (is_regex && s[i] == '\\') { // \D \W \S \B \A \Z are not capitals
+            ++i;
+            continue;
+        }
+        if (s[i] >= 'A' && s[i] <= 'Z') return true;
+    }
+    return false;
+}
+
+void drop_empty(std::vector<std::string>& v) { v.erase(std::remove(v.begin(), v.end(), std::string()), v.end()); }
+
 } // anonymous namespace
 
 // ===========================================================================
@@ -107,41 +190,139 @@ inline void put_utf8(std::string& s, uint32_t cp) {
 // ===========================================================================
 
 Query::Query(Options o) : opt_(std::move(o)) {
+    if (opt_.default_year == 0) opt_.default_year = current_year();
     auto tag = [](Kind k, size_t i) { return (static_cast<uint32_t>(k) << 24) | static_cast<uint32_t>(i); };
-    auto case_sensitive = [&](const std::string& s) {
-        switch (opt_.case_mode) {
-            case CaseMode::Sensitive: return true;
-            case CaseMode::Insensitive: return false;
-            case CaseMode::Smart: break;
-        }
-        for (char c : s) {
-            if (c >= 'A' && c <= 'Z') return true;
-        }
-        return false;
-    };
+    drop_empty(opt_.search);
+    drop_empty(opt_.exclude);
+    drop_empty(opt_.all_of);
+    drop_empty(opt_.regex);
+    if (opt_.all_of.size() > kMaxTerms) opt_.all_of.resize(kMaxTerms);
+    if (opt_.where.size() > kMaxTerms) opt_.where.resize(kMaxTerms);
+    if (opt_.regex.size() > kMaxTerms) opt_.regex.resize(kMaxTerms);
 
-    std::vector<Literal> lits;
-    for (size_t i = 0; i < std::size(kLevelWords); ++i) lits.push_back({kLevelWords[i].word, false, tag(kLevelWord, i)});
-    for (size_t i = 0; i < std::size(kKeywords); ++i) lits.push_back({kKeywords[i].text, false, tag(kKeyword, i)});
-    // Empty texts would match everywhere; they're dropped.
-    opt_.search.erase(std::remove(opt_.search.begin(), opt_.search.end(), std::string()), opt_.search.end());
-    opt_.exclude.erase(std::remove(opt_.exclude.begin(), opt_.exclude.end(), std::string()), opt_.exclude.end());
+    for (const std::string& p : opt_.regex) {
+        Regex re;
+        std::string err;
+        if (!re.compile(p, !smart_sensitive(p, opt_.case_mode, true), err) && error_.empty()) {
+            error_ = "regex '" + p + "': " + err;
+        }
+        // A regex whose matches all start with a fixed text of 3+ bytes is
+        // only tried where that text occurs (much less work per line).
+        regex_prefix_.push_back(re.prefix().size() >= 3);
+        regex_has_req_.push_back(regex_prefix_.back() || !re.required().empty());
+        regexes_.push_back(std::move(re));
+    }
+
+    std::vector<Literal> stats, anchors, excludes;
+    for (size_t i = 0; i < std::size(kLevelWords); ++i) stats.push_back({kLevelWords[i].word, false, tag(kLevelWord, i)});
+    for (size_t i = 0; i < std::size(kKeywords); ++i) stats.push_back({kKeywords[i].text, false, tag(kKeyword, i)});
     for (size_t i = 0; i < opt_.search.size(); ++i) {
-        lits.push_back({opt_.search[i], case_sensitive(opt_.search[i]), tag(kSearch, i)});
+        anchors.push_back({opt_.search[i], smart_sensitive(opt_.search[i], opt_.case_mode, false), tag(kSearch, i)});
     }
+    for (size_t i = 0; i < regexes_.size(); ++i) {
+        if (regex_prefix_[i]) {
+            anchors.push_back({regexes_[i].prefix(), regexes_[i].prefix_case_sensitive(), tag(kRegexReq, i)});
+            continue;
+        }
+        for (const std::string& r : regexes_[i].required()) {
+            anchors.push_back({r, regexes_[i].required_case_sensitive(), tag(kRegexReq, i)});
+        }
+    }
+    for (size_t i = 0; i < opt_.all_of.size(); ++i) {
+        anchors.push_back({opt_.all_of[i], smart_sensitive(opt_.all_of[i], opt_.case_mode, false), tag(kAllOf, i)});
+    }
+    for (size_t i = 0; i < opt_.where.size(); ++i) anchors.push_back({opt_.where[i].key, true, tag(kFieldKey, i)});
     for (size_t i = 0; i < opt_.exclude.size(); ++i) {
-        lits.push_back({opt_.exclude[i], case_sensitive(opt_.exclude[i]), tag(kExclude, i)});
+        excludes.push_back({opt_.exclude[i], smart_sensitive(opt_.exclude[i], opt_.case_mode, false), tag(kExclude, i)});
     }
-    matcher_.build(std::move(lits));
-    selects_ = !opt_.search.empty() || opt_.min_level != Level::None || opt_.all_lines;
+
+    std::vector<Literal> dense = stats;
+    dense.insert(dense.end(), anchors.begin(), anchors.end());
+    dense.insert(dense.end(), excludes.begin(), excludes.end());
+    matcher_.build(std::move(dense));
+    std::vector<Literal> sparse = anchors;
+    sparse.insert(sparse.end(), excludes.begin(), excludes.end());
+    sparse_matcher_.build(std::move(sparse));
+    level_matcher_.build(std::move(stats));
+
+    text_criteria_ = !opt_.search.empty() || !opt_.regex.empty() || !opt_.all_of.empty() || !opt_.where.empty();
+    const bool time_filter = opt_.since != kNoTime || opt_.until != kNoTime;
+    selects_ = text_criteria_ || opt_.min_level != Level::None || opt_.all_lines || time_filter;
+    needs_times_ = time_filter || opt_.match_times;
+
+    // Can lines without an anchor literal be skipped unseen?
+    bool anchored = true;
+    if (!opt_.search.empty() || !opt_.regex.empty()) {
+        for (bool has : regex_has_req_) anchored = anchored && has;
+    } else if (opt_.all_of.empty() && opt_.where.empty()) {
+        anchored = false;
+    }
+    sparse_ = !opt_.line_stats && text_criteria_ && anchored && opt_.min_level == Level::None && !opt_.all_lines &&
+              !time_filter && !opt_.timeline && !opt_.groups;
+}
+
+// ===========================================================================
+// Highlighter
+// ===========================================================================
+
+Highlighter::Highlighter(const Query& q) : q_(q) {
+    for (size_t i = 0; i < q.regexes().size(); ++i) res_.push_back(std::make_unique<RegexSearcher>(q.regexes()[i]));
+}
+
+std::vector<std::pair<size_t, size_t>> Highlighter::spans(const char* p, size_t n) {
+    std::vector<std::pair<size_t, size_t>> out;
+    hits_.clear();
+    q_.sparse_matcher().find(p, n, hits_);
+    const auto& lits = q_.sparse_matcher().literals();
+    const bool ww = q_.options().whole_word;
+    for (const Hit& h : hits_) {
+        const Literal& lit = lits[h.literal];
+        const Query::Kind k = Query::kind_of(lit.tag);
+        if (k != Query::kSearch && k != Query::kAllOf) continue;
+        if (ww && !is_whole_word(p, n, h.pos, lit.text.size())) continue;
+        out.push_back({h.pos, h.pos + lit.text.size()});
+    }
+    for (auto& re : res_) {
+        size_t from = 0, b = 0, e = 0;
+        while (from <= n && re->find(p, n, from, &b, &e)) {
+            if (e > b) out.push_back({b, e});
+            from = e > b ? e : b + 1;
+        }
+    }
+    for (const FieldCond& c : q_.options().where) {
+        std::string_view v;
+        if (c.op != FieldCond::Op::Exists && find_field(p, n, c.key, v) && !v.empty()) {
+            const size_t b = static_cast<size_t>(v.data() - p);
+            out.push_back({b, b + v.size()});
+        }
+    }
+    std::sort(out.begin(), out.end());
+    std::vector<std::pair<size_t, size_t>> merged;
+    for (const auto& s : out) {
+        if (!merged.empty() && s.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, s.second);
+        } else {
+            merged.push_back(s);
+        }
+    }
+    return merged;
 }
 
 // ===========================================================================
 // ChunkInspector
 // ===========================================================================
 
-ChunkInspector::ChunkInspector(const Query& q, uint64_t file_size) : q_(q), file_size_(file_size) {
+ChunkInspector::ChunkInspector(const Query& q, uint64_t file_size)
+    : q_(q), file_size_(file_size), year_(q.options().default_year) {
     r_.enabled = true;
+}
+
+ChunkInspector::~ChunkInspector() = default;
+
+RegexSearcher& ChunkInspector::searcher(size_t i) {
+    if (res_.size() <= i) res_.resize(q_.regexes().size());
+    if (!res_[i]) res_[i] = std::make_unique<RegexSearcher>(q_.regexes()[i]);
+    return *res_[i];
 }
 
 void ChunkInspector::feed(const char* p, size_t n, uint64_t file_off) {
@@ -196,6 +377,35 @@ void ChunkInspector::finish() {
     }
 }
 
+void ChunkInspector::seed(const char* p, size_t n, bool starts_at_line) {
+    size_t s = 0;
+    if (!starts_at_line) {
+        const void* nl = std::memchr(p, '\n', n);
+        if (!nl) return;
+        s = static_cast<size_t>(static_cast<const char*>(nl) - p) + 1;
+    }
+    if (s >= n) return;
+    Options o = q_.options();
+    o.search.clear();
+    o.regex.clear();
+    o.all_of.clear();
+    o.where.clear();
+    o.exclude.clear();
+    o.min_level = Level::None;
+    o.since = o.until = kNoTime;
+    o.all_lines = false;
+    o.groups = false;
+    o.timeline = false;
+    o.match_times = false;
+    o.line_stats = true;
+    const Query plain(o);
+    ChunkInspector tmp(plain, file_size_);
+    tmp.feed(p + s, n - s, 0);
+    entry_ = tmp.entry_;
+    // the time of the open entry is needed if this query looks at times
+    if (q_.needs_times() && entry_.open && entry_.time == kNoTime) entry_.time = entry_.last_time;
+}
+
 void ChunkInspector::feed_utf16(const unsigned char* p, size_t n, bool big_endian, uint64_t file_off) {
     for (size_t i = 0; i + 1 < n; i += 2) {
         const uint32_t u = big_endian ? (uint32_t(p[i]) << 8 | p[i + 1]) : (uint32_t(p[i + 1]) << 8 | p[i]);
@@ -233,16 +443,33 @@ void ChunkInspector::feed_utf16(const unsigned char* p, size_t n, bool big_endia
 
 void ChunkInspector::standalone_line(const char* p, size_t len, uint64_t file_off, uint64_t full_len) {
     hits_.clear();
+    if (q_.sparse()) {
+        q_.sparse_matcher().find(p, len, hits_);
+        ++r_.lines;
+        if (!hits_.empty()) sparse_line(p, len, file_off, full_len, r_.lines, hits_.data(), hits_.size(), 0);
+        return;
+    }
     q_.matcher().find(p, len, hits_);
     process_line(p, len, file_off, full_len, hits_.data(), hits_.size(), 0);
 }
 
+void ChunkInspector::note_time(int64_t t) noexcept {
+    if (t == kNoTime) return;
+    if (r_.time_first == kNoTime || t < r_.time_first) r_.time_first = t;
+    if (r_.time_last == kNoTime || t > r_.time_last) r_.time_last = t;
+}
+
 void ChunkInspector::process_region(const char* p, size_t n, uint64_t file_off) {
+    if (q_.sparse()) {
+        process_sparse(p, n, file_off);
+        return;
+    }
     hits_.clear();
     q_.matcher().find(p, n, hits_);
     const Hit* h = hits_.data();
     const Hit* const hend = h + hits_.size();
     size_t pos = 0;
+    size_t last_start = 0;
     while (pos < n) {
         const char* nl = static_cast<const char*>(std::memchr(p + pos, '\n', n - pos));
         const size_t end = nl ? static_cast<size_t>(nl - p) : n;
@@ -250,84 +477,228 @@ void ChunkInspector::process_region(const char* p, size_t n, uint64_t file_off) 
         if (len && p[pos + len - 1] == '\r') --len;
         const Hit* h0 = h;
         while (h != hend && h->pos < end) ++h;
+        last_start = pos;
         process_line(p + pos, len, file_off + pos, len, h0, static_cast<size_t>(h - h0), static_cast<uint32_t>(pos));
         pos = end + 1;
     }
+    if (q_.options().timeline) {
+        // Range of times: the first and last line of every block is enough
+        // (logs are written in order); problem lines add theirs anyway.
+        const char* e = static_cast<const char*>(std::memchr(p, '\n', n));
+        note_time(parse_line_time(p, e ? static_cast<size_t>(e - p) : n, year_));
+        note_time(parse_line_time(p + last_start, n - last_start, year_));
+    }
+}
+
+void ChunkInspector::process_sparse(const char* p, size_t n, uint64_t file_off) {
+    hits_.clear();
+    q_.sparse_matcher().find(p, n, hits_);
+    const Hit* h = hits_.data();
+    const Hit* const hend = h + hits_.size();
+    size_t counted = 0;          // newlines before this offset are counted
+    uint64_t line_no = r_.lines; // lines before `counted`
+    while (h != hend) {
+        const size_t pos = h->pos;
+        size_t ls = pos;
+        while (ls > counted && p[ls - 1] != '\n') --ls;
+        line_no += count_newlines(p + counted, ls - counted);
+        const char* nl = static_cast<const char*>(std::memchr(p + pos, '\n', n - pos));
+        const size_t end = nl ? static_cast<size_t>(nl - p) : n;
+        size_t len = end - ls;
+        if (len && p[ls + len - 1] == '\r') --len;
+        const Hit* h0 = h;
+        while (h != hend && h->pos < end) ++h;
+        ++line_no;
+        sparse_line(p + ls, len, file_off + ls, len, line_no, h0, static_cast<size_t>(h - h0), static_cast<uint32_t>(ls));
+        counted = end + 1 < n ? end + 1 : n;
+    }
+    line_no += count_newlines(p + counted, n - counted);
+    r_.lines = line_no;
+}
+
+void ChunkInspector::sparse_line(const char* p, size_t len, uint64_t file_off, uint64_t full_len, uint64_t line_no,
+                                 const Hit* hits, size_t nhits, uint32_t hit_base) {
+    bool excluded = false;
+    if (!text_selected(p, len, hits, nhits, hit_base, &excluded) || excluded) return;
+    r_.selected++;
+    // Level and time are only needed for lines that are kept (-c: none).
+    if (r_.matches.size() >= q_.options().max_stored) return;
+    line_hits_.clear();
+    q_.level_matcher().find(p, len, line_hits_);
+    LineClass c;
+    classify(q_.level_matcher().literals(), p, len, line_hits_.data(), line_hits_.size(), 0, c);
+    const Level level = c.has_field ? c.level : c.keyword_level();
+    const int64_t t = q_.options().match_times ? parse_line_time(p, len, year_) : kNoTime;
+    store(line_no, file_off, full_len, level, static_cast<uint8_t>(kMatchHasSearchHit | (c.keywords ? kMatchHasKeyword : 0)), t);
+}
+
+bool ChunkInspector::text_selected(const char* p, size_t len, const Hit* hits, size_t nhits, uint32_t hit_base,
+                                   bool* excluded) {
+    const Options& opt = q_.options();
+    const auto& lits = (q_.sparse() ? q_.sparse_matcher() : q_.matcher()).literals();
+    bool any = false;
+    uint64_t regex_seen = 0, all_seen = 0, field_seen = 0;
+    for (size_t i = 0; i < nhits; ++i) {
+        const size_t rel = hits[i].pos - hit_base;
+        const Literal& lit = lits[hits[i].literal];
+        const size_t wlen = lit.text.size();
+        if (rel + wlen > len) continue;
+        const uint32_t idx = Query::index_of(lit.tag);
+        switch (Query::kind_of(lit.tag)) {
+            case Query::kSearch:
+                if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) any = true;
+                break;
+            case Query::kExclude:
+                if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) *excluded = true;
+                break;
+            case Query::kRegexReq:
+                // Prefix literal: the match can only start right here.
+                if (!q_.regex_prefix_[idx]) regex_seen |= 1ull << idx;
+                else if (!any && searcher(idx).matches_at(p, len, rel)) any = true;
+                break;
+            case Query::kAllOf:
+                if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) all_seen |= 1ull << idx;
+                break;
+            case Query::kFieldKey: field_seen |= 1ull << idx; break;
+            default: break;
+        }
+    }
+    if (*excluded) return false;
+    if (!opt.search.empty() || !opt.regex.empty()) {
+        for (size_t i = 0; !any && i < q_.regexes_.size(); ++i) {
+            if (q_.regex_prefix_[i] || (q_.regex_has_req_[i] && !(regex_seen >> i & 1))) continue;
+            if (searcher(i).matches(p, len)) any = true;
+        }
+        if (!any) return false;
+    }
+    const size_t na = opt.all_of.size();
+    if (na && all_seen != (na == 64 ? ~0ull : (1ull << na) - 1)) return false;
+    for (size_t i = 0; i < opt.where.size(); ++i) {
+        if (!(field_seen >> i & 1) || !eval_field(opt.where[i], p, len)) return false;
+    }
+    return true;
+}
+
+void ChunkInspector::store(uint64_t line, uint64_t file_off, uint64_t full_len, Level level, uint8_t flags,
+                           int64_t time) {
+    if (r_.matches.size() >= q_.options().max_stored) return;
+    Match m;
+    m.line = line;
+    m.offset = file_off;
+    m.time = time;
+    m.length = static_cast<uint32_t>(std::min<uint64_t>(full_len, UINT32_MAX));
+    m.level = level;
+    m.flags = flags;
+    r_.matches.push_back(m);
 }
 
 void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, uint64_t full_len, const Hit* hits,
                                   size_t nhits, uint32_t hit_base) {
     r_.lines++;
     const Options& opt = q_.options();
-    if (nhits == 0 && !opt.all_lines) {
-        r_.level_lines[0]++;
-        return; // the common case for most queries: nothing to look at
-    }
+    LineClass c;
+    if (nhits) classify(q_.matcher().literals(), p, len, hits, nhits, hit_base, c);
+    const Level kw_level = c.keyword_level();
 
-    const auto& lits = q_.matcher().literals();
-    Level level = Level::None;
-    bool explicit_level = false;
-    size_t level_pos = 0;
-    uint32_t keywords = 0;
-    bool search_hit = false, excluded = false;
-
-    for (size_t i = 0; i < nhits; ++i) {
-        const size_t rel = hits[i].pos - hit_base;
-        const Literal& lit = lits[hits[i].literal];
-        const size_t wlen = lit.text.size();
-        if (rel + wlen > len) continue; // would run into the line break
-        const uint32_t idx = Query::index_of(lit.tag);
-        switch (Query::kind_of(lit.tag)) {
-            case Query::kLevelWord:
-                if (!explicit_level && rel < kLevelWindow && is_whole_word(p, len, rel, wlen) &&
-                    is_level_token(p, len, rel, wlen)) {
-                    level = kLevelWords[idx].level;
-                    explicit_level = true;
-                    level_pos = rel;
-                }
-                break;
-            case Query::kKeyword: {
-                const Keyword& k = kKeywords[idx];
-                if (k.word_start && rel > 0 && is_word_byte(static_cast<unsigned char>(p[rel - 1]))) break;
-                if (k.word_end && rel + wlen < len && is_word_byte(static_cast<unsigned char>(p[rel + wlen]))) break;
-                if (idx == 0 && is_negated(p, rel)) break; // "error"
-                keywords |= 1u << idx;
-                break;
-            }
-            case Query::kSearch:
-                if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) search_hit = true;
-                break;
-            case Query::kExclude:
-                if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) excluded = true;
-                break;
+    // Does the line continue the entry above (stack trace, wrapped message)?
+    bool cont = false;
+    if (opt.multiline && entry_.open && !c.has_field && len > 0) {
+        const char c0 = p[0];
+        if (c0 == ' ' || c0 == '\t') {
+            cont = true;
+        } else if (starts_with(p, len, "Caused by") || starts_with(p, len, "Suppressed:") || starts_with(p, len, "...")) {
+            cont = true;
+        } else if (entry_.level >= Level::Warning && exception_like(p, len)) {
+            cont = true;
+        } else if (entry_.has_time && kw_level <= entry_.level && !starts_like_time(p, len)) {
+            cont = true;
         }
     }
 
-    if (!explicit_level && keywords) level = (keywords & kErrorKeywords) ? Level::Error : Level::Warning;
-    r_.level_lines[static_cast<int>(level)]++;
-    if (explicit_level) r_.lines_with_level_field++;
-    for (uint32_t k = keywords; k; k &= k - 1) r_.keyword_lines[__builtin_ctz(k)]++;
-
-    if (level >= Level::Warning) {
-        const size_t b = file_size_ ? static_cast<size_t>(file_off * kHistogramBuckets / file_size_) : 0;
-        auto& hist = level >= Level::Error ? r_.hist_errors : r_.hist_warnings;
-        hist[std::min<size_t>(b, kHistogramBuckets - 1)]++;
-        if (opt.groups) add_group(p, len, explicit_level ? level_pos : 0, level, file_off);
+    Level level;
+    int64_t t = kNoTime;
+    if (cont) {
+        level = entry_.level;
+        r_.continuation_lines++;
+        if (q_.needs_times()) t = entry_.time != kNoTime ? entry_.time : entry_.last_time;
+    } else {
+        level = c.has_field ? c.level : kw_level;
+        r_.level_lines[static_cast<int>(level)]++;
+        if (c.has_field) r_.lines_with_level_field++;
+        const bool ts_like = len && starts_like_time(p, len);
+        if (q_.needs_times() || (opt.timeline && level >= Level::Warning)) {
+            t = parse_line_time(p, len, year_);
+            if (t != kNoTime) {
+                entry_.last_time = t;
+                if (opt.timeline) note_time(t);
+            }
+        }
+        entry_.open = opt.multiline && (c.has_field || ts_like || level >= Level::Warning);
+        entry_.has_time = ts_like;
+        entry_.level = level;
+        entry_.time = t;
+        if (t == kNoTime && q_.needs_times()) t = entry_.last_time; // unstructured line: time of the line above
+        if (level >= Level::Warning) {
+            const size_t b = file_size_ ? static_cast<size_t>(file_off * kHistogramBuckets / file_size_) : 0;
+            auto& hist = level >= Level::Error ? r_.hist_errors : r_.hist_warnings;
+            hist[std::min<size_t>(b, kHistogramBuckets - 1)]++;
+            if (opt.timeline) count_time(t, level);
+            if (opt.groups) add_group(p, len, c.has_field ? c.level_pos : 0, level, file_off);
+        }
     }
+    for (uint32_t k = c.keywords; k; k &= k - 1) r_.keyword_lines[__builtin_ctz(k)]++;
 
-    if (!q_.selects() || excluded) return;
-    const bool selected = opt.all_lines || ((opt.search.empty() || search_hit) &&
-                                            (opt.min_level == Level::None || level >= opt.min_level));
-    if (!selected) return;
+    if (!q_.selects()) return;
+    bool excluded = false;
+    if ((q_.has_text_criteria() || !opt.exclude.empty()) && (nhits || q_.has_text_criteria())) {
+        if (!text_selected(p, len, hits, nhits, hit_base, &excluded)) return;
+    }
+    if (opt.min_level != Level::None && level < opt.min_level) return;
+    if (opt.since != kNoTime || opt.until != kNoTime) {
+        if (t == kNoTime) return;
+        if (opt.since != kNoTime && t < opt.since) return;
+        if (opt.until != kNoTime && t > opt.until) return;
+    }
     r_.selected++;
-    if (r_.matches.size() < opt.max_stored) {
-        Match m;
-        m.line = r_.lines;
-        m.offset = file_off;
-        m.length = static_cast<uint32_t>(std::min<uint64_t>(full_len, UINT32_MAX));
-        m.level = level;
-        m.flags = static_cast<uint8_t>((keywords ? kMatchHasKeyword : 0) | (search_hit ? kMatchHasSearchHit : 0));
-        r_.matches.push_back(m);
+    const uint8_t flags = static_cast<uint8_t>((c.keywords ? kMatchHasKeyword : 0) |
+                                               (q_.has_text_criteria() ? kMatchHasSearchHit : 0) |
+                                               (cont ? kMatchContinuation : 0));
+    store(r_.lines, file_off, full_len, level, flags, opt.match_times ? t : kNoTime);
+}
+
+void ChunkInspector::count_time(int64_t t, Level level) {
+    if (t == kNoTime) return;
+    const int64_t unit = r_.time_unit;
+    const int64_t b = (t >= 0 ? t / unit : (t - unit + 1) / unit) * unit;
+    auto it = time_index_.find(b);
+    TimeCount* tc;
+    if (it == time_index_.end()) {
+        time_index_.emplace(b, static_cast<uint32_t>(r_.time_counts.size()));
+        r_.time_counts.push_back({b, 0, 0});
+        tc = &r_.time_counts.back();
+    } else {
+        tc = &r_.time_counts[it->second];
+    }
+    if (level >= Level::Error) tc->errors++;
+    else tc->warnings++;
+    if (r_.time_counts.size() > kMaxTimeBuckets) {
+        // Coarser buckets: minute -> hour -> day -> 30 days.
+        r_.time_unit = unit == 60000 ? 3600000 : unit == 3600000 ? 86400000 : unit * 30;
+        std::vector<TimeCount> old;
+        old.swap(r_.time_counts);
+        time_index_.clear();
+        for (const TimeCount& x : old) {
+            const int64_t u = r_.time_unit;
+            const int64_t nb = (x.t >= 0 ? x.t / u : (x.t - u + 1) / u) * u;
+            auto j = time_index_.find(nb);
+            if (j == time_index_.end()) {
+                time_index_.emplace(nb, static_cast<uint32_t>(r_.time_counts.size()));
+                r_.time_counts.push_back({nb, x.errors, x.warnings});
+            } else {
+                r_.time_counts[j->second].errors += x.errors;
+                r_.time_counts[j->second].warnings += x.warnings;
+            }
+        }
     }
 }
 
@@ -397,10 +768,13 @@ Result ChunkInspector::merge(std::vector<Result>&& chunks, uint64_t max_stored, 
     Result out;
     out.enabled = true;
     std::unordered_map<std::string, size_t> group_at;
+    for (const Result& c : chunks) out.time_unit = std::max(out.time_unit, c.time_unit);
+    std::unordered_map<int64_t, size_t> time_at;
     for (Result& c : chunks) {
         const uint64_t base = out.lines;
         out.lines += c.lines;
         for (int i = 0; i < kLevelCount; ++i) out.level_lines[i] += c.level_lines[i];
+        out.continuation_lines += c.continuation_lines;
         out.lines_with_level_field += c.lines_with_level_field;
         for (int i = 0; i < kKeywordCount; ++i) out.keyword_lines[i] += c.keyword_lines[i];
         out.selected += c.selected;
@@ -426,7 +800,22 @@ Result ChunkInspector::merge(std::vector<Result>&& chunks, uint64_t max_stored, 
             out.hist_errors[i] += c.hist_errors[i];
             out.hist_warnings[i] += c.hist_warnings[i];
         }
+        if (c.time_first != kNoTime && (out.time_first == kNoTime || c.time_first < out.time_first)) out.time_first = c.time_first;
+        if (c.time_last != kNoTime && (out.time_last == kNoTime || c.time_last > out.time_last)) out.time_last = c.time_last;
+        const int64_t u = out.time_unit;
+        for (const TimeCount& x : c.time_counts) {
+            const int64_t b = (x.t >= 0 ? x.t / u : (x.t - u + 1) / u) * u;
+            auto it = time_at.find(b);
+            if (it == time_at.end()) {
+                time_at.emplace(b, out.time_counts.size());
+                out.time_counts.push_back({b, x.errors, x.warnings});
+            } else {
+                out.time_counts[it->second].errors += x.errors;
+                out.time_counts[it->second].warnings += x.warnings;
+            }
+        }
     }
+    std::sort(out.time_counts.begin(), out.time_counts.end(), [](const TimeCount& a, const TimeCount& b) { return a.t < b.t; });
     std::stable_sort(out.groups.begin(), out.groups.end(),
                      [](const Group& a, const Group& b) { return a.count > b.count; });
     if (out.groups.size() > keep_groups) out.groups.resize(keep_groups);

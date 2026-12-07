@@ -10,8 +10,11 @@
 
 #include "../platform.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -71,6 +74,62 @@ void InputFile::close() noexcept {
         ::close(static_cast<int>(native_));
         native_ = -1;
     }
+}
+
+uint64_t InputFile::refresh_size() noexcept {
+    struct stat st;
+    if (native_ >= 0 && fstat(static_cast<int>(native_), &st) == 0) size_ = static_cast<uint64_t>(st.st_size);
+    return size_;
+}
+
+bool OutputFile::create(const std::filesystem::path& path) {
+    close();
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        error_ = static_cast<unsigned long>(errno);
+        return false;
+    }
+    native_ = fd;
+    error_ = 0;
+    return true;
+}
+
+bool OutputFile::write(const char* p, size_t n) noexcept {
+    while (n) {
+        const ssize_t w = ::write(static_cast<int>(native_), p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            error_ = static_cast<unsigned long>(errno);
+            return false;
+        }
+        p += w;
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool OutputFile::close() noexcept {
+    if (native_ >= 0) {
+        if (::close(static_cast<int>(native_)) != 0 && error_ == 0) error_ = static_cast<unsigned long>(errno);
+        native_ = -1;
+    }
+    return error_ == 0;
+}
+
+std::string OutputFile::describe_error() const { return std::strerror(static_cast<int>(error_)); }
+
+std::filesystem::path make_temp_path(const std::string& suffix) {
+    static std::atomic<unsigned> counter{0};
+    const char* dir = std::getenv("TMPDIR");
+    std::filesystem::path base = dir && *dir ? std::filesystem::path(dir) : std::filesystem::path("/tmp");
+    return base / ("fastlog-" + std::to_string(getpid()) + "-" + std::to_string(++counter) + suffix);
+}
+
+void sleep_ms(unsigned ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = static_cast<long>(ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
 } // namespace fastlog::platform

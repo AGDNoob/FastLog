@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace fastlog::cli {
@@ -27,13 +28,15 @@ struct Config {
     bool json = false;
     bool color = false;
     bool multi_file = false;      // print file names in front of lines
+    bool only_matching = false;   // -o: print the matching parts, not whole lines
     uint64_t max_count = UINT64_MAX;
     unsigned before = 0, after = 0; // context lines
     size_t top = 10;              // groups in the summary
-    // For highlighting search hits in printed lines (same rules as the query).
-    std::vector<std::string> search;
-    inspect::CaseMode case_mode = inspect::CaseMode::Smart;
-    bool whole_word = false;
+    // For highlighting hits in printed lines.
+    const inspect::Query* query = nullptr;
+    // --baseline: group patterns known from an earlier run; others are "new".
+    bool have_baseline = false;
+    std::unordered_set<std::string> baseline;
 };
 
 // Buffered stdout writer (std::cout is slow for millions of lines).
@@ -67,6 +70,8 @@ std::string format_bytes(uint64_t bytes);
 void print_stats(Out& out, const FileStats& s);
 void print_aggregate(Out& out, const std::vector<FileStats>& ok_files);
 void print_lines(Out& out, const FileStats& s, const Config& cfg);
+// Matching lines of several files as one list, ordered by timestamp.
+void print_merged(Out& out, const std::vector<FileStats>& files, const Config& cfg);
 void print_summary(Out& out, const FileStats& s, const Config& cfg);
 void print_summary_total(Out& out, const std::vector<FileStats>& ok_files);
 void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg, const char* version);

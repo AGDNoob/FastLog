@@ -14,7 +14,7 @@ echo "================="
 # Check if running as root
 if [ "$EUID" -ne 0 ]; then
     echo "Error: Please run with sudo"
-    echo "Usage: curl -fsSL https://raw.githubusercontent.com/$REPO/main/dist/install-linux.sh | sudo bash"
+    echo "Usage: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install-linux.sh | sudo bash"
     exit 1
 fi
 

@@ -1,6 +1,8 @@
 // FastLog command line version.
 
 #include "analyzer.hpp"
+#include "cli/follow.hpp"
+#include "cli/glob.hpp"
 #include "cli/report.hpp"
 #include "inspect/inspector.hpp"
 #include "platform/platform.hpp"
@@ -11,80 +13,129 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace fastlog;
 
-constexpr const char* VERSION = "1.1.0";
+constexpr const char* VERSION = "1.2.0";
 constexpr const char* GITHUB_REPO = "AGDNoob/FastLog";
 
 namespace {
 
 void print_version() {
-    std::cout << "FastLog v" << VERSION << "\n"
-              << "Ultra High-Performance Log Analyzer\n"
+    std::cout << "FastLog " << VERSION << "\n"
               << "https://github.com/" << GITHUB_REPO << "\n";
 }
 
-void check_update() {
-    std::cout << "Checking for updates...\n";
-    const std::string latest = platform::fetch_latest_version(GITHUB_REPO);
-    if (latest.empty()) {
-        std::cerr << "Could not check for updates. Check your internet connection.\n"
-                  << "Releases: https://github.com/" << GITHUB_REPO << "/releases/latest\n";
-        return;
+// "1.10.2" -> {1, 10, 2}; anything after the numbers ("-beta") is ignored.
+std::vector<unsigned> version_numbers(const std::string& v) {
+    std::vector<unsigned> out;
+    unsigned cur = 0;
+    bool digits = false;
+    for (char c : v) {
+        if (c >= '0' && c <= '9') {
+            cur = cur * 10 + static_cast<unsigned>(c - '0');
+            digits = true;
+        } else if (c == '.' && digits) {
+            out.push_back(cur);
+            cur = 0;
+            digits = false;
+        } else {
+            break;
+        }
     }
-    if (latest == VERSION) {
-        std::cout << "You're running the latest version (v" << VERSION << ")\n";
-    } else {
-        std::cout << "New version available: v" << latest << " (current: v" << VERSION << ")\n"
+    if (digits) out.push_back(cur);
+    while (!out.empty() && out.back() == 0) out.pop_back(); // 1.2 == 1.2.0
+    return out;
+}
+
+int check_update() {
+    std::cout << "Looking up the latest release on github.com/" << GITHUB_REPO << " ...\n";
+    std::string latest, error;
+    if (!platform::fetch_latest_version(GITHUB_REPO, latest, error)) {
+        std::cerr << "Could not find out: " << error << ".\n"
+                  << "Releases: https://github.com/" << GITHUB_REPO << "/releases\n";
+        return 1;
+    }
+    const auto have = version_numbers(VERSION), got = version_numbers(latest);
+    if (got > have) {
+        std::cout << "Version " << latest << " is available (this is " << VERSION << ").\n"
                   << "Download: https://github.com/" << GITHUB_REPO << "/releases/latest\n";
+    } else if (got == have) {
+        std::cout << "This is the latest version (" << VERSION << ").\n";
+    } else {
+        std::cout << "This version (" << VERSION << ") is newer than the latest release (" << latest << ").\n";
     }
+    return 0;
 }
 
 void print_usage(std::ostream& os) {
-    os << "FastLog v" << VERSION << " - Ultra High-Performance Log Analyzer\n\n"
+    os << "FastLog " << VERSION << " - log file analyzer\n\n"
        << "Usage:\n"
-       << "  fastlog [options] <path>...    Analyze files and/or directories\n\n"
-       << "  Directories are scanned recursively for text files. Without options,\n"
-       << "  FastLog prints statistics plus error/warning counts for each file.\n\n"
-       << "What to show:\n"
-       << "  -e, --search TEXT    Lines containing TEXT (repeat for several: any of them)\n"
+       << "  fastlog [options] <path>...\n\n"
+       << "  Paths are files or folders (searched recursively for text files, .gz\n"
+       << "  included). Without options, FastLog prints statistics and the number of\n"
+       << "  errors and warnings for each file.\n\n"
+       << "Selecting lines (several criteria: a line must meet all of them):\n"
+       << "  -e, --search TEXT    Lines containing TEXT (repeat: any of them)\n"
+       << "  -r, --regex RE       Lines matching the regular expression RE (repeat: any)\n"
+       << "  -a, --and TEXT       Lines that also contain TEXT (repeat: all of them)\n"
        << "  -x, --exclude TEXT   Leave out lines containing TEXT (repeatable)\n"
-       << "  -E, --errors         Error lines: level ERROR/FATAL/CRITICAL/..., or, for lines\n"
-       << "                       without a level, error keywords (exception, failed, ...)\n"
+       << "      --where COND     Field condition, e.g. status>=500, user=alice,\n"
+       << "                       msg~timeout, latency_ms>250, trace_id (field present).\n"
+       << "                       Fields are key=value, key: value or JSON. Repeatable.\n"
+       << "  -E, --errors         Errors: level ERROR/FATAL/CRITICAL/..., or, without a\n"
+       << "                       level, error keywords (exception, failed, ...)\n"
        << "  -W, --warnings       Warnings and errors\n"
-       << "      --level LEVEL    Lines at LEVEL or worse: trace, debug, info, warn, error, fatal\n"
-       << "      --all            Every line (with -x: every line except those)\n"
-       << "  -s, --summary        Report: lines per level, keyword counts, the most frequent\n"
-       << "                       errors/warnings (grouped), where in the file they are\n\n"
-       << "  -e/--level/--errors combine: \"-E -e disk\" = error lines that mention disk.\n\n"
+       << "      --level LEVEL    LEVEL or worse: trace, debug, info, warn, error, fatal\n"
+       << "      --since TIME     Only lines from TIME on, by their timestamp\n"
+       << "      --until TIME     Only lines up to TIME. TIME: 2026-12-07, \"2026-12-07 14:30\",\n"
+       << "                       14:30 (today), -30m / -2h / -1d (before now)\n"
+       << "      --all            Every line\n\n"
+       << "  Lines of a stack trace or other multi-line entry count as part of the\n"
+       << "  entry: with --errors they are printed with it.\n\n"
        << "Matching:\n"
-       << "  -i, --ignore-case    Ignore case (default: \"smart case\" -- case-insensitive\n"
-       << "                       unless TEXT contains capital letters)\n"
+       << "  -i, --ignore-case    Ignore case (default: ignore case unless TEXT has capitals)\n"
        << "  -S, --case-sensitive Match case exactly\n"
        << "  -w, --word           TEXT must be a whole word\n\n"
        << "Output:\n"
-       << "  -c, --count          Only the number of matching lines per file\n"
-       << "  -l, --files-with-matches  Only the names of files with matching lines\n"
-       << "  -m, --max-count N    At most N matching lines per file\n"
-       << "  -A N, -B N, -C N     N lines of context after / before / around each match\n"
-       << "      --top N          Error groups shown by --summary (default 10)\n"
+       << "  -c, --count          Only the number of selected lines per file\n"
+       << "  -l, --files-with-matches  Only the names of files with selected lines\n"
+       << "  -o, --only-matching  Only the matching parts of each line\n"
+       << "  -m, --max-count N    At most N lines per file\n"
+       << "  -A N, -B N, -C N     N lines of context after / before / around each line\n"
+       << "      --merge          Lines of all files in one list, ordered by time\n"
+       << "  -s, --summary        Report: entries per level, keywords, the most frequent\n"
+       << "                       errors and warnings (grouped), when they happened\n"
+       << "      --top N          Groups shown by --summary (default 10)\n"
+       << "      --save-baseline FILE  Store the error/warning groups in FILE\n"
+       << "      --baseline FILE  Compare with a stored baseline: mark groups that are new\n"
        << "      --json           JSON instead of text\n"
-       << "      --color WHEN     auto (default), always, never\n\n"
+       << "      --color WHEN     auto (default), always, never\n"
+       << "      --no-multiline   Treat every line on its own (no stack trace grouping)\n\n"
+       << "Following a growing log:\n"
+       << "  -f, --follow         Print the last selected lines, then new ones as they are\n"
+       << "                       written (Ctrl+C to stop). Without a filter: every line.\n"
+       << "      --tail N         How many lines to print first (default 10)\n\n"
+       << "Files:\n"
+       << "      --glob PATTERN   Only files in folders whose name matches PATTERN (* ? [a-z]\n"
+       << "                       **); !PATTERN leaves them out. Repeatable.\n"
+       << "      --flat           Don't descend into subfolders\n\n"
        << "General:\n"
-       << "      --flat           Don't descend into subdirectories\n"
-       << "  -j, --threads N      Use N worker threads (default: all logical cores)\n"
-       << "      --time           Print elapsed time and throughput to stderr\n"
+       << "  -j, --threads N      Worker threads (default: all logical cores)\n"
+       << "      --time           Print the elapsed time and throughput to stderr\n"
        << "  -h, --help           Show this help\n"
-       << "  -v, --version        Show version info\n"
-       << "      --update         Check for updates\n"
+       << "  -v, --version        Show the version\n"
+       << "      --update         Check whether a newer version has been released\n"
        << "      --               Treat all following arguments as paths\n\n"
-       << "Exit status: 0 = ok (with a line filter: something matched), 1 = nothing\n"
-       << "matched / a file could not be read, 2 = usage error.\n";
+       << "Exit status: 0 = ok (when selecting lines: some were found), 1 = nothing\n"
+       << "found, or (statistics, summary) a file could not be read, 2 = invalid\n"
+       << "arguments, or (when selecting lines) a file could not be read.\n";
 }
 
 // Upper bound on --threads: without one, `--threads 4000000000` tried to
@@ -128,8 +179,49 @@ bool parse_level(std::string v, inspect::Level& out) {
     return true;
 }
 
+// File name filter from --glob options.
+struct GlobFilter {
+    std::vector<std::string> include, exclude;
+    bool empty() const { return include.empty() && exclude.empty(); }
+    bool accepts(const std::string& rel) const {
+        for (const auto& p : exclude) {
+            if (cli::glob_matches_path(p, rel)) return false;
+        }
+        if (include.empty()) return true;
+        for (const auto& p : include) {
+            if (cli::glob_matches_path(p, rel)) return true;
+        }
+        return false;
+    }
+};
+
+bool read_baseline(const std::string& path, std::unordered_set<std::string>& out) {
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty() && line[0] != '#') out.insert(line);
+    }
+    return true;
+}
+
+bool write_baseline(const std::string& path, const std::vector<FileStats>& files) {
+    std::set<std::string> patterns;
+    for (const auto& s : files) {
+        for (const auto& g : s.insights.groups) patterns.insert(g.pattern);
+    }
+    std::ofstream o(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+    if (!o) return false;
+    o << "# FastLog baseline: one error/warning pattern per line (numbers replaced by #)\n";
+    for (const auto& p : patterns) o << p << "\n";
+    return static_cast<bool>(o);
+}
+
 // Short flags without a value may be bundled: "-iw" = "-i -w".
-constexpr const char* kBundleable = "EWsiSwclhv";
+constexpr const char* kBundleable = "EWsiSwclhvnof";
+// Short options that take a value.
+constexpr const char* kWithValue = "eraxmjABC";
 
 } // anonymous namespace
 
@@ -141,6 +233,14 @@ int main(int argc, char* argv[]) {
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "--") break;
+        // A value attached to a short option: "-C3" = "-C 3", "-eERROR" = "-e ERROR".
+        if (a.size() > 2 && a[0] == '-' && std::strchr(kWithValue, a[1])) {
+            const std::string opt = a.substr(0, 2), val = a.substr(2);
+            args[i] = opt;
+            args.insert(args.begin() + static_cast<long>(i) + 1, val);
+            ++i;
+            continue;
+        }
         if (a.size() > 2 && a[0] == '-' && a[1] != '-' &&
             a.find_first_not_of(kBundleable, 1) == std::string::npos) {
             std::vector<std::string> split;
@@ -152,10 +252,13 @@ int main(int argc, char* argv[]) {
     }
 
     bool recursive = true, show_time = false, summary = false, count = false, files_only = false;
-    bool json = false, all_lines = false;
+    bool json = false, all_lines = false, only_matching = false, merge = false, follow = false;
+    bool no_multiline = false;
     enum class ColorWhen { Auto, Always, Never } color_when = ColorWhen::Auto;
     unsigned requested_threads = 0; // 0 = hardware_concurrency()
-    uint64_t max_count = UINT64_MAX, top = 10, before = 0, after = 0;
+    uint64_t max_count = UINT64_MAX, top = 10, before = 0, after = 0, tail = 10;
+    std::string since_text, until_text, baseline_in, baseline_out;
+    GlobFilter globs;
     inspect::Options qopt;
     std::vector<std::string> paths;
     bool flags_done = false;
@@ -196,8 +299,7 @@ int main(int argc, char* argv[]) {
             print_version();
             return 0;
         } else if (a == "--update") {
-            check_update();
-            return 0;
+            return check_update();
         } else if (a == "--flat") {
             recursive = false;
         } else if (a == "--time") {
@@ -209,9 +311,21 @@ int main(int argc, char* argv[]) {
         } else if (is_opt(a, "-e", "--search")) {
             if (!value_of(i, "--search", v) || v.empty()) return fail("-e/--search expects a text");
             qopt.search.push_back(v);
+        } else if (is_opt(a, "-r", "--regex")) {
+            if (!value_of(i, "--regex", v) || v.empty()) return fail("-r/--regex expects a regular expression");
+            qopt.regex.push_back(v);
+        } else if (is_opt(a, "-a", "--and")) {
+            if (!value_of(i, "--and", v) || v.empty()) return fail("-a/--and expects a text");
+            qopt.all_of.push_back(v);
         } else if (is_opt(a, "-x", "--exclude")) {
             if (!value_of(i, "--exclude", v) || v.empty()) return fail("-x/--exclude expects a text");
             qopt.exclude.push_back(v);
+        } else if (is_opt(a, "--where", "--where")) {
+            inspect::FieldCond c;
+            std::string err;
+            if (!value_of(i, "--where", v)) return fail("--where expects a condition like status>=500");
+            if (!inspect::parse_field_cond(v, c, err)) return fail("--where " + v + ": " + err);
+            qopt.where.push_back(std::move(c));
         } else if (a == "-E" || a == "--errors") {
             qopt.min_level = std::max(qopt.min_level, inspect::Level::Error);
         } else if (a == "-W" || a == "--warnings") {
@@ -220,6 +334,10 @@ int main(int argc, char* argv[]) {
             if (!value_of(i, "--level", v) || !parse_level(v, qopt.min_level)) {
                 return fail("--level expects trace, debug, info, warn, error or fatal");
             }
+        } else if (is_opt(a, "--since", "--since")) {
+            if (!value_of(i, "--since", since_text)) return fail("--since expects a time");
+        } else if (is_opt(a, "--until", "--until")) {
+            if (!value_of(i, "--until", until_text)) return fail("--until expects a time");
         } else if (a == "--all") {
             all_lines = true;
         } else if (a == "-s" || a == "--summary") {
@@ -234,6 +352,10 @@ int main(int argc, char* argv[]) {
             count = true;
         } else if (a == "-l" || a == "--files-with-matches") {
             files_only = true;
+        } else if (a == "-o" || a == "--only-matching") {
+            only_matching = true;
+        } else if (a == "-n" || a == "--line-number") {
+            // Line numbers are always printed; accepted for grep habits.
         } else if (is_opt(a, "-m", "--max-count")) {
             if (!value_of(i, "--max-count", v) || !parse_count(v, max_count)) return fail("-m/--max-count expects a number");
         } else if (a == "-A" || a == "-B" || a == "-C" || a.rfind("--context=", 0) == 0 || a == "--context") {
@@ -244,6 +366,24 @@ int main(int argc, char* argv[]) {
             else before = after = n;
         } else if (is_opt(a, "--top", "--top")) {
             if (!value_of(i, "--top", v) || !parse_count(v, top) || top == 0) return fail("--top expects a positive number");
+        } else if (a == "--merge") {
+            merge = true;
+        } else if (a == "-f" || a == "--follow") {
+            follow = true;
+        } else if (is_opt(a, "--tail", "--tail")) {
+            if (!value_of(i, "--tail", v) || !parse_count(v, tail)) return fail("--tail expects a number");
+        } else if (is_opt(a, "--glob", "--glob")) {
+            if (!value_of(i, "--glob", v) || v.empty() || v == "!") return fail("--glob expects a pattern");
+            if (v[0] == '!') globs.exclude.push_back(v.substr(1));
+            else globs.include.push_back(v);
+        } else if (is_opt(a, "--baseline", "--baseline")) {
+            if (!value_of(i, "--baseline", baseline_in) || baseline_in.empty()) return fail("--baseline expects a file");
+        } else if (is_opt(a, "--save-baseline", "--save-baseline")) {
+            if (!value_of(i, "--save-baseline", baseline_out) || baseline_out.empty()) {
+                return fail("--save-baseline expects a file");
+            }
+        } else if (a == "--no-multiline") {
+            no_multiline = true;
         } else if (a == "--json") {
             json = true;
         } else if (is_opt(a, "--color", "--color") || a == "--colour") {
@@ -264,13 +404,48 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    qopt.all_lines = all_lines;
-    const bool selects = !qopt.search.empty() || qopt.min_level != inspect::Level::None || all_lines;
-    if (!selects && !qopt.exclude.empty()) {
-        return fail("-x/--exclude needs something to select: -e, --errors, --warnings, --level or --all");
+    // ---- Time range
+    const int64_t now = inspect::local_now_ms();
+    if (!since_text.empty()) {
+        qopt.since = inspect::parse_user_time(since_text, now, false);
+        if (qopt.since == inspect::kNoTime) return fail("--since: can't read '" + since_text + "' as a time");
     }
-    if ((count || files_only) && !selects) return fail("-c/-l need -e, --errors, --warnings, --level or --all");
-    if (summary && selects) return fail("--summary can't be combined with -e/--errors/--level; run them separately");
+    if (!until_text.empty()) {
+        qopt.until = inspect::parse_user_time(until_text, now, true);
+        if (qopt.until == inspect::kNoTime) return fail("--until: can't read '" + until_text + "' as a time");
+    }
+    if (qopt.since != inspect::kNoTime && qopt.until != inspect::kNoTime && qopt.since > qopt.until) {
+        return fail("--since is later than --until");
+    }
+
+    // ---- Which mode, and what the analysis has to collect
+    const bool text_criteria =
+        !qopt.search.empty() || !qopt.regex.empty() || !qopt.all_of.empty() || !qopt.where.empty();
+    const bool time_filter = qopt.since != inspect::kNoTime || qopt.until != inspect::kNoTime;
+    bool selects = text_criteria || qopt.min_level != inspect::Level::None || all_lines || time_filter;
+    if (!baseline_in.empty() || !baseline_out.empty()) summary = true;
+
+    if (follow) {
+        if (count || files_only || summary || json || merge) {
+            return fail("-f/--follow prints lines; it can't be combined with -c, -l, --summary, --json or --merge");
+        }
+        if (!selects) all_lines = selects = true; // like tail -f
+    }
+    if (!selects && !qopt.exclude.empty()) {
+        return fail("-x/--exclude needs something to select: -e, -r, -a, --where, --errors, --level, --since or --all");
+    }
+    if ((count || files_only) && !selects) {
+        return fail("-c/-l need something to select: -e, -r, -a, --where, --errors, --level, --since or --all");
+    }
+    if (summary && selects) {
+        return fail("--summary (and --baseline) can't be combined with line filters; run them separately");
+    }
+    if (only_matching && !text_criteria) return fail("-o needs -e, -r, -a or --where: something to print");
+    if (only_matching && (before || after)) return fail("-o can't be combined with context lines (-A/-B/-C)");
+    if (merge && (before || after)) return fail("--merge can't be combined with context lines (-A/-B/-C)");
+    if (merge && (count || files_only || summary || !selects)) {
+        return fail("--merge needs a line filter and can't be combined with -c, -l or --summary");
+    }
 
     cli::Config cfg;
     cfg.mode = count ? cli::Mode::Count
@@ -283,15 +458,31 @@ int main(int argc, char* argv[]) {
     cfg.before = static_cast<unsigned>(before);
     cfg.after = static_cast<unsigned>(after);
     cfg.top = static_cast<size_t>(top);
-    cfg.search = qopt.search;
-    cfg.case_mode = qopt.case_mode;
-    cfg.whole_word = qopt.whole_word;
+    cfg.only_matching = only_matching;
     if (color_when == ColorWhen::Always) cfg.color = true;
     else if (color_when == ColorWhen::Auto) cfg.color = !json && !std::getenv("NO_COLOR") && platform::stdout_supports_color();
+    if (!baseline_in.empty()) {
+        if (!read_baseline(baseline_in, cfg.baseline)) {
+            std::cerr << "Error: can't read the baseline " << baseline_in << "\n";
+            return 2;
+        }
+        cfg.have_baseline = true;
+    }
 
+    qopt.all_lines = all_lines;
     qopt.max_stored = cfg.mode == cli::Mode::Lines ? max_count : 0;
     qopt.groups = cfg.mode == cli::Mode::Summary;
+    qopt.multiline = !no_multiline;
+    // Counting every line's level is only needed for the statistics and the
+    // summary; a search only looks at the lines it selects (much faster).
+    qopt.line_stats = cfg.mode == cli::Mode::Stats || cfg.mode == cli::Mode::Summary;
+    qopt.timeline = cfg.mode == cli::Mode::Summary;
+    qopt.match_times = merge || (json && cfg.mode == cli::Mode::Lines);
     const inspect::Query query(qopt);
+    if (!query.error().empty()) return fail(query.error());
+    cfg.query = &query;
+    // Encoding, line lengths etc. only for the statistics and the summary.
+    const bool byte_stats = cfg.mode == cli::Mode::Stats || cfg.mode == cli::Mode::Summary;
 
     unsigned hw_threads = std::thread::hardware_concurrency();
     if (hw_threads == 0) hw_threads = 4;
@@ -326,12 +517,15 @@ int main(int argc, char* argv[]) {
                         prefix += static_cast<char>(std::filesystem::path::preferred_separator);
                     }
                 }
-                auto listed = Analyzer::list_directory(path, recursive, prefix);
-                entries.insert(entries.end(), std::make_move_iterator(listed.begin()),
-                               std::make_move_iterator(listed.end()));
+                auto listed = Analyzer::list_directory(path, recursive, "");
+                for (auto& e : listed) {
+                    if (!globs.empty() && !globs.accepts(e.display)) continue;
+                    e.display = prefix + e.display;
+                    entries.push_back(std::move(e));
+                }
             } else {
                 // Explicitly named files are always analyzed, whatever
-                // their extension.
+                // their name or extension.
                 uint64_t size = std::filesystem::file_size(path, ec);
                 std::string display;
                 if (multi) {
@@ -352,7 +546,23 @@ int main(int argc, char* argv[]) {
         }
         cfg.multi_file = entries.size() > 1 || any_directory;
 
-        const auto stats = Analyzer::analyze_files(entries, pool, &query);
+        if (follow) {
+            for (const auto& e : entries) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(e.path, ec)) {
+                    unsigned char magic[2] = {0, 0};
+                    std::ifstream in(e.path, std::ios::binary);
+                    in.read(reinterpret_cast<char*>(magic), 2);
+                    if (magic[0] == 0x1f && magic[1] == 0x8b) {
+                        return fail("-f/--follow can't follow a compressed (.gz) file: " + e.display);
+                    }
+                }
+            }
+            out.flush();
+            return cli::follow(entries, query, cfg, tail);
+        }
+
+        const auto stats = Analyzer::analyze_files(entries, pool, &query, byte_stats);
 
         // An unreadable file is reported on stderr and makes the exit code
         // non-zero, but doesn't hide the other files' results.
@@ -389,7 +599,11 @@ int main(int argc, char* argv[]) {
                     if (several) cli::print_summary_total(out, ok_stats);
                     break;
                 case cli::Mode::Lines:
-                    for (const auto& s : ok_stats) cli::print_lines(out, s, cfg);
+                    if (merge) {
+                        cli::print_merged(out, ok_stats, cfg);
+                    } else {
+                        for (const auto& s : ok_stats) cli::print_lines(out, s, cfg);
+                    }
                     break;
                 case cli::Mode::Count:
                     for (const auto& s : ok_stats) {
@@ -405,6 +619,15 @@ int main(int argc, char* argv[]) {
             }
         }
         out.flush();
+
+        if (!baseline_out.empty()) {
+            if (!write_baseline(baseline_out, ok_stats)) {
+                std::cerr << "Error: can't write the baseline " << baseline_out << "\n";
+                any_failed = true;
+            } else {
+                std::cerr << "Baseline saved to " << baseline_out << "\n";
+            }
+        }
 
         if (show_time) {
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

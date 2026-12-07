@@ -26,8 +26,11 @@ public:
     // that run on `pool`; result.filename is the file's own name.
     // With a `query`, lines are also inspected (levels, keywords, search;
     // see inspect/inspector.hpp) in the same pass; results in .insights.
+    // Without `byte_stats` only lines are inspected (no encoding, line
+    // length, delimiter statistics): what a plain search needs, faster.
+    // gzip files are decompressed into the temp directory first.
     static FileStats analyze_file(const std::filesystem::path& filepath, ThreadPool& pool,
-                                  const inspect::Query* query = nullptr);
+                                  const inspect::Query* query = nullptr, bool byte_stats = true);
 
     // Lists the text files under `dirpath` (see looks_like_text_file in
     // analyzer.cpp). Each entry's display name is its path relative to
@@ -41,11 +44,19 @@ public:
     // two kinds of parallelism (see analyzer.cpp). Results are in the
     // same order as `files`, with filename set to each entry's display.
     static std::vector<FileStats> analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool,
-                                                const inspect::Query* query = nullptr);
+                                                const inspect::Query* query = nullptr, bool byte_stats = true);
 
     // list_directory + analyze_files.
     static std::vector<FileStats> analyze_directory(const std::filesystem::path& dirpath, bool recursive,
                                                     ThreadPool& pool, const inspect::Query* query = nullptr);
+
+    // Text encoding from the first bytes: BOM, or UTF-16 recognized by its
+    // NUL-byte pattern. utf16: 0 = 8-bit/UTF-8, 1 = UTF-16 LE, 2 = UTF-16 BE.
+    struct TextEncoding {
+        int utf16 = 0;
+        size_t bom_len = 0;
+    };
+    static TextEncoding detect_encoding(const unsigned char* p, size_t n) noexcept;
 
     static AggregateStats aggregate(const std::vector<FileStats>& file_stats) noexcept;
 };

@@ -13,7 +13,9 @@
 
 namespace fastlog::inspect {
 
-enum class SourceEncoding : uint8_t { Utf8, EightBit, Utf16LE, Utf16BE };
+// Auto: UTF-8 if the line is valid UTF-8, else Windows-1252 (for files whose
+// encoding wasn't determined, e.g. by a plain search).
+enum class SourceEncoding : uint8_t { Utf8, EightBit, Utf16LE, Utf16BE, Auto };
 
 class LineReader {
 public:

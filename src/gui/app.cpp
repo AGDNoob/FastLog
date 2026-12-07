@@ -2,11 +2,13 @@
 
 #include "../analyzer.hpp"
 #include "../kernel/dispatch.hpp"
+#include "../platform/platform.hpp"
 #include "../pool.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 
 namespace fastlog::gui {
@@ -150,24 +152,37 @@ void App::worker_loop() {
 
 inspect::Options App::current_options() const {
     inspect::Options o;
-    if (!search_.text.empty()) o.search.push_back(search_.text);
+    if (!search_.text.empty()) {
+        if (regex_) o.regex.push_back(search_.text);
+        else o.search.push_back(search_.text);
+    }
     o.case_mode = case_sensitive_ ? inspect::CaseMode::Sensitive : inspect::CaseMode::Insensitive;
     o.whole_word = whole_word_;
     o.min_level = level_filter_ == 1 ? Level::Warning : level_filter_ == 2 ? Level::Error : Level::None;
     o.all_lines = level_filter_ == 0 && search_.text.empty();
     o.max_stored = kMaxRowsPerFile;
     o.groups = true;
+    o.timeline = true;    // the timeline shows time when the log has timestamps
+    o.match_times = true; // ... and needs the rows' times to jump to
     return o;
 }
 
 void App::request_analysis() {
     if (paths_.empty()) return;
+    requested_search_ = search_.text;
+    search_pending_ = false;
+    search_error_.clear();
+    if (regex_ && !search_.text.empty()) {
+        inspect::Regex re;
+        if (!re.compile(search_.text, !case_sensitive_, search_error_)) {
+            dirty_ = true;
+            return; // shown in the list header; the old results stay
+        }
+    }
     auto_filter_ = false;
     auto job = std::make_unique<Job>();
     job->paths = paths_;
     job->options = current_options();
-    requested_search_ = search_.text;
-    search_pending_ = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
         pending_ = std::move(job);
@@ -219,7 +234,20 @@ void App::take_results() {
     std::string cur_name;
     if (same_paths && current_file()) cur_name = current_file()->filename;
     const bool first = !cur_ || !same_paths;
+    // A live refresh keeps the view; at the bottom it follows new lines.
+    const bool keep = keep_view_ && same_paths;
+    keep_view_ = false;
+    const auto* old_rows = matches();
+    const bool at_end = old_rows && scroll_ + visible_rows_ >= static_cast<double>(old_rows->size());
+    const double old_scroll = scroll_;
+    const int64_t old_selected = selected_;
+    hl_.reset();
+    hl_query_.reset();
     cur_ = std::move(r);
+    hl_query_ = std::make_unique<inspect::Query>(cur_->options);
+    if (hl_query_->has_text_criteria() && hl_query_->error().empty()) {
+        hl_ = std::make_unique<inspect::Highlighter>(*hl_query_);
+    }
     file_idx_ = 0;
     if (!cur_name.empty()) {
         for (size_t i = 0; i < cur_->files.size(); ++i) {
@@ -242,6 +270,18 @@ void App::take_results() {
     scroll_ = 0;
     detail_row_ = -2;
     dirty_ = true;
+    if (const auto* rows = matches()) {
+        const int64_t n = static_cast<int64_t>(rows->size());
+        if (keep) {
+            scroll_ = at_end ? std::max(0.0, static_cast<double>(n - visible_rows_)) : old_scroll;
+            selected_ = old_selected < n ? old_selected : -1;
+        }
+        if (jump_offset_ != UINT64_MAX) {
+            selected_ = row_of_offset(jump_offset_);
+            want_scroll_to_selection_ = selected_ >= 0;
+        }
+    }
+    jump_offset_ = UINT64_MAX;
     if (first && auto_filter_) {
         auto_filter_ = false;
         uint64_t problems = 0;
@@ -258,8 +298,11 @@ bool App::busy() const {
     return running_ || pending_ || ready_;
 }
 
-bool App::needs_tick() const {
-    return busy() || search_pending_;
+int App::tick_ms() const {
+    if (busy() || search_pending_) return 50;
+    if (live_ && cur_) return 500;
+    if (!notice_.empty()) return 1000; // to hide it again
+    return -1;
 }
 
 void App::wait_idle() {
@@ -289,6 +332,160 @@ void App::set_level_filter(int f) {
 void App::select_row(int64_t row) {
     selected_ = row;
     want_scroll_to_selection_ = true;
+}
+
+void App::notify(const std::string& s, bool error) {
+    notice_ = s;
+    notice_error_ = error;
+    notice_at_ = std::chrono::steady_clock::now();
+    dirty_ = true;
+}
+
+// ===========================================================================
+// Bookmarks, export, live mode
+// ===========================================================================
+
+std::map<uint64_t, uint64_t>& App::bookmarks() {
+    static std::map<uint64_t, uint64_t> none;
+    const FileStats* f = current_file();
+    if (!f) {
+        none.clear();
+        return none;
+    }
+    return bookmarks_[f->source_path_utf8.empty() ? f->path_utf8 : f->source_path_utf8];
+}
+
+int64_t App::row_of_offset(uint64_t offset) const {
+    const auto* m = matches();
+    if (!m) return -1;
+    auto it = std::lower_bound(m->begin(), m->end(), offset,
+                               [](const inspect::Match& mm, uint64_t o) { return mm.offset < o; });
+    if (it == m->end() || it->offset != offset) return -1;
+    return static_cast<int64_t>(it - m->begin());
+}
+
+void App::toggle_bookmark() {
+    const auto* m = matches();
+    if (!m || selected_ < 0 || selected_ >= static_cast<int64_t>(m->size())) return;
+    const inspect::Match& mt = (*m)[static_cast<size_t>(selected_)];
+    auto& bm = bookmarks();
+    if (!bm.erase(mt.line)) bm[mt.line] = mt.offset;
+    dirty_ = true;
+}
+
+void App::jump_bookmark(int dir) {
+    const auto* m = matches();
+    auto& bm = bookmarks();
+    if (!m || m->empty() || bm.empty()) return;
+    const uint64_t here = selected_ >= 0 ? (*m)[static_cast<size_t>(selected_)].line : (dir > 0 ? 0 : UINT64_MAX);
+    // Nearest bookmark in that direction that is among the shown rows.
+    if (dir > 0) {
+        for (auto it = bm.upper_bound(here); it != bm.end(); ++it) {
+            const int64_t row = row_of_offset(it->second);
+            if (row >= 0) return select_row(row);
+        }
+    } else {
+        for (auto it = std::make_reverse_iterator(bm.lower_bound(here)); it != bm.rend(); ++it) {
+            const int64_t row = row_of_offset(it->second);
+            if (row >= 0) return select_row(row);
+        }
+    }
+    notify("No more bookmarks among the shown lines");
+}
+
+void App::go_to_line(uint64_t line, uint64_t offset) {
+    (void)line;
+    const int64_t row = row_of_offset(offset);
+    if (row >= 0) {
+        select_row(row);
+        dirty_ = true;
+        return;
+    }
+    // Filtered out: show all lines, then select it.
+    search_.text.clear();
+    search_.cursor = 0;
+    level_filter_ = 0;
+    jump_offset_ = offset;
+    request_analysis();
+}
+
+// Writes the shown lines (as they are in the file, converted to UTF-8) to a
+// new file next to the log, or into the current folder if that fails.
+void App::export_lines() {
+    const FileStats* f = current_file();
+    const auto* m = matches();
+    if (!f || !m || m->empty()) {
+        notify("Nothing to export", true);
+        return;
+    }
+    ensure_reader();
+    const fs::path src = fs::u8path(f->source_path_utf8.empty() ? f->path_utf8 : f->source_path_utf8);
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &now);
+#else
+    localtime_r(&now, &tm);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
+    std::string stem = to_utf8(src.filename());
+    if (stem.size() > 3 && stem.compare(stem.size() - 3, 3, ".gz") == 0) stem.resize(stem.size() - 3);
+    const fs::path name = fs::u8path(stem + ".fastlog-" + stamp + ".txt");
+    std::error_code ec;
+    std::vector<fs::path> targets = {src.parent_path() / name, fs::current_path(ec) / name};
+    platform::OutputFile out;
+    fs::path written;
+    for (const fs::path& t : targets) {
+        if (!t.empty() && out.create(platform::native_path(t))) {
+            written = t;
+            break;
+        }
+    }
+    if (written.empty()) {
+        notify("Cannot write the export: " + out.describe_error(), true);
+        return;
+    }
+    std::string buf;
+    buf.reserve(1 << 20);
+    bool ok = true;
+    for (const inspect::Match& mt : *m) {
+        buf += reader_->text_at(mt.offset, 1 << 20);
+        buf += '\n';
+        if (buf.size() >= (1 << 20)) {
+            ok = ok && out.write(buf.data(), buf.size());
+            buf.clear();
+        }
+    }
+    ok = ok && out.write(buf.data(), buf.size());
+    ok = out.close() && ok;
+    if (!ok) {
+        notify("Writing the export failed: " + out.describe_error(), true);
+        return;
+    }
+    std::string msg = "Saved " + fmt_num(m->size()) + " lines to " + to_utf8(written);
+    if (f->insights.selected > m->size()) msg += " (the first " + fmt_num(m->size()) + " of " + fmt_num(f->insights.selected) + ")";
+    notify(msg);
+}
+
+// Live mode: analyze again when a file's size changed.
+void App::check_live() {
+    if (!live_ || !cur_ || busy()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - live_checked_ < std::chrono::milliseconds(1000)) return;
+    live_checked_ = now;
+    size_t checked = 0;
+    for (const FileStats& f : cur_->files) {
+        if (++checked > 2000) break;
+        const std::string& p = f.source_path_utf8.empty() ? f.path_utf8 : f.source_path_utf8;
+        std::error_code ec;
+        const uint64_t size = fs::file_size(fs::u8path(p), ec);
+        if (!ec && size != (f.compressed_bytes ? f.compressed_bytes : f.total_bytes)) {
+            keep_view_ = true;
+            request_analysis();
+            return;
+        }
+    }
 }
 
 // ===========================================================================
@@ -403,6 +600,8 @@ bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
     c_ = &canvas;
     dirty_ = false;
     take_results();
+    check_live();
+    if (!notice_.empty() && std::chrono::steady_clock::now() - notice_at_ > std::chrono::seconds(8)) notice_.clear();
     ui_.begin(canvas, in, scale_percent);
     const Theme& t = ui_.t;
     canvas.clear(t.bg);
@@ -428,7 +627,7 @@ bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
         draw_topbar(top);
         draw_sidebar(side);
         const Rect toolbar{main.x, main.y, main.w, ui_.sc(56)};
-        const Rect timeline{main.x, toolbar.bottom(), main.w, ui_.sc(40)};
+        const Rect timeline{main.x, toolbar.bottom(), main.w, ui_.sc(54)};
         Rect list{main.x, timeline.bottom(), main.w, main.bottom() - timeline.bottom()};
         draw_toolbar(toolbar);
         draw_timeline(timeline);
@@ -500,6 +699,10 @@ void App::handle_keys() {
     if (selected_ >= 0 && in.key(static_cast<Key>('C'), kModCtrl) && win_) {
         win_->set_clipboard(line_text((*m)[static_cast<size_t>(selected_)].offset));
     }
+    if (in.key(static_cast<Key>('B'), kModCtrl)) toggle_bookmark();
+    if (in.key(Key::F2)) jump_bookmark(+1);
+    if (in.key(Key::F2, kModShift)) jump_bookmark(-1);
+    if (in.key(static_cast<Key>('S'), kModCtrl)) export_lines();
 }
 
 // ===========================================================================
@@ -570,6 +773,21 @@ void App::draw_topbar(const Rect& r) {
     bx -= rw;
     if (ui_.button(make_id("reload"), {bx, by, rw, bh}, "", Ui::ButtonKind::Ghost, icons::reload)) request_analysis();
     if (ui_.hovering({bx, by, rw, bh})) ui_.tooltip_text("Analyze again (F5)");
+    // live mode
+    bx -= rw + ui_.sc(6);
+    {
+        const Rect lr{bx, by, rw, bh};
+        if (ui_.button(make_id("live"), lr, "", live_ ? Ui::ButtonKind::Primary : Ui::ButtonKind::Ghost, icons::live)) {
+            live_ = !live_;
+            live_checked_ = std::chrono::steady_clock::now();
+            notify(live_ ? "Live: the view updates when the file grows" : "Live mode off");
+        }
+        if (ui_.hovering(lr)) ui_.tooltip_text(live_ ? "Live mode is on: click to stop" : "Live mode: update when the file grows");
+    }
+    // export
+    bx -= rw + ui_.sc(6);
+    if (ui_.button(make_id("export"), {bx, by, rw, bh}, "", Ui::ButtonKind::Ghost, icons::save)) export_lines();
+    if (ui_.hovering({bx, by, rw, bh})) ui_.tooltip_text("Save the shown lines to a file (Ctrl+S)");
     bx -= ui_.sc(130) + ui_.sc(8);
     if (ui_.button(make_id("open-folder"), {bx, by, ui_.sc(130), bh}, "Open folder", Ui::ButtonKind::Normal, icons::folder))
         open_dialog(true);
@@ -613,7 +831,11 @@ void App::draw_status(const Rect& r) {
         if (!cur_->error.empty()) c.text_in(ui_.sans(), {x + ui_.sc(16), r.y, r.w / 3, r.h}, cur_->error, t.error);
     }
     const FileStats* f = current_file();
-    if (f && f->ok() && f->insights.selected > f->insights.matches.size()) {
+    if (!notice_.empty()) {
+        c.text_in(ui_.sans(), {r.x, r.y, r.w - ui_.sc(12), r.h}, notice_, notice_error_ ? t.error : t.info, 2);
+    } else if (live_) {
+        c.text_in(ui_.sans(), {r.x, r.y, r.w - ui_.sc(12), r.h}, "Live", t.info, 2);
+    } else if (f && f->ok() && f->insights.selected > f->insights.matches.size()) {
         const std::string s = "Showing the first " + fmt_num(f->insights.matches.size()) + " of " +
                               fmt_num(f->insights.selected) + " lines - narrow the search to see the rest";
         c.text_in(ui_.sans(), {r.x, r.y, r.w - ui_.sc(12), r.h}, s, t.warn, 2);
@@ -774,6 +996,44 @@ void App::draw_sidebar(const Rect& r) {
         y += ui_.sc(22);
     }
 
+    // ---- bookmarks
+    {
+        auto& bm = bookmarks();
+        if (!bm.empty()) {
+            section("BOOKMARKS  " + fmt_num(bm.size()));
+            const int rh = ui_.sc(26);
+            uint64_t remove = 0;
+            std::pair<uint64_t, uint64_t> go{0, 0};
+            for (const auto& [line, off] : bm) {
+                const Rect row{x - ui_.sc(6), y, w + ui_.sc(12), rh};
+                if (y + rh >= r.y && y < r.bottom()) {
+                    const bool over = ui_.hovering(row);
+                    if (over) {
+                        c.fill_round_rect(row, ui_.sc(6), t.hover);
+                        ui_.cursor = Cursor::Hand;
+                        ui_.tooltip_text("Click: go to the line  \xC2\xB7  right click: remove the bookmark");
+                    }
+                    if (over && ui_.in.right_pressed) remove = line;
+                    else if (ui_.clicked(make_id("bm", line), row)) go = {line, off};
+                    const int bs = ui_.sc(12);
+                    icons::bookmark(c, {x, y + (rh - bs) / 2, bs, bs}, t.accent);
+                    const std::string num = fmt_num(line);
+                    const int nw = ui_.mono().width(num);
+                    c.text_in(ui_.mono(), {x + ui_.sc(18), y, nw + ui_.sc(4), rh}, num, t.dim);
+                    c.text_in(ui_.mono(), {x + ui_.sc(26) + nw, y, w - nw - ui_.sc(26), rh}, line_text(off), t.faint);
+                }
+                y += rh;
+            }
+            if (remove) {
+                bm.erase(remove);
+                dirty_ = true;
+            } else if (go.first) {
+                go_to_line(go.first, go.second);
+            }
+            y += ui_.sc(6);
+        }
+    }
+
     // ---- top issues
     if (!r_in.groups.empty()) {
         section("TOP ISSUES");
@@ -855,7 +1115,7 @@ void App::draw_toolbar(const Rect& r) {
     };
     ChipDef chips[] = {{"Errors", "Err", 2, t.error}, {"Warnings +", "Warn +", 1, t.warn}, {"All lines", "All", 0, 0}};
     // narrow window: short labels, so the search field keeps some room
-    int need = ui_.sc(14 + 10 + 36 + 6 + 36 + 12 + 14 + 260);
+    int need = ui_.sc(14 + 10 + 36 + 6 + 36 + 6 + 36 + 12 + 14 + 260);
     for (const ChipDef& d : chips) need += ui_.sans().width(d.label) + ui_.sc(d.dot ? 42 : 32);
     if (need > r.w) {
         for (ChipDef& d : chips) d.label = d.short_label;
@@ -888,19 +1148,27 @@ void App::draw_toolbar(const Rect& r) {
         if (!search_.text.empty()) request_analysis();
     }
     if (ui_.hovering({right, y, tw, h})) ui_.tooltip_text("Match case");
+    right -= tw + ui_.sc(6);
+    if (ui_.chip(make_id("regex"), {right, y + ui_.sc(2), tw, h - ui_.sc(4)}, ".*", regex_)) {
+        regex_ = !regex_;
+        if (!search_.text.empty()) request_analysis();
+        else search_error_.clear();
+    }
+    if (ui_.hovering({right, y, tw, h})) ui_.tooltip_text("Regular expression, e.g.  timeout after \\d+ ms");
     right -= ui_.sc(12);
 
     const Rect field{r.x + ui_.sc(14), y, right - r.x - ui_.sc(14), h};
     const std::string before = search_.text;
-    if (ui_.text_field(make_id("search"), field, search_, "Search lines (Ctrl+F)  \xE2\x80\x94  e.g. timeout, disk, user id",
-                       icons::search)) {
+    const char* placeholder = regex_ ? "Regular expression (Ctrl+F)  \xE2\x80\x94  e.g. user=\\w+ .*denied"
+                                     : "Search lines (Ctrl+F)  \xE2\x80\x94  e.g. timeout, disk, user id";
+    if (ui_.text_field(make_id("search"), field, search_, placeholder, icons::search)) {
         request_analysis(); // Enter: now
     }
     if (search_.text != before) dirty_ = true;
 }
 
 // ===========================================================================
-// Timeline: where in the file the problems are
+// Timeline: when (or, without timestamps, where in the file) the problems are
 // ===========================================================================
 
 void App::draw_timeline(const Rect& r) {
@@ -911,46 +1179,126 @@ void App::draw_timeline(const Rect& r) {
     c.fill_round_rect(area, ui_.sc(6), t.panel);
     if (!f || !f->ok() || f->total_bytes == 0) return;
     const inspect::Result& res = f->insights;
-    uint64_t peak = 1;
-    for (int i = 0; i < inspect::kHistogramBuckets; ++i) peak = std::max<uint64_t>(peak, res.hist_errors[i] + res.hist_warnings[i]);
-    const Rect bars = area.inset(ui_.sc(6), ui_.sc(4));
-    const double bw = bars.w / static_cast<double>(inspect::kHistogramBuckets);
-    for (int i = 0; i < inspect::kHistogramBuckets; ++i) {
-        const uint64_t e = res.hist_errors[i], w = res.hist_warnings[i];
-        if (!e && !w) continue;
-        const int x0 = bars.x + static_cast<int>(i * bw), x1 = bars.x + static_cast<int>((i + 1) * bw) - 1;
-        // sqrt scale keeps small clusters visible next to a big one
+    const auto* m = matches();
+    // Bars on top, a row of labels below them.
+    const Font& small = ui_.sans();
+    const int label_h = small.line_height();
+    Rect bars = area.inset(ui_.sc(6), ui_.sc(4));
+    bars.h -= label_h;
+    auto labels = [&](const std::string& left, const std::string& right) {
+        const int y = bars.bottom();
+        c.text_in(small, {bars.x, y, bars.w / 2, label_h}, left, t.faint);
+        c.text_in(small, {bars.x + bars.w / 2, y, bars.w / 2, label_h}, right, t.faint, 2);
+    };
+
+    // Draws one column: warnings on top of errors, sqrt scale so small
+    // clusters stay visible next to a big one.
+    auto column = [&](int x0, int x1, uint64_t e, uint64_t w, uint64_t peak) {
+        if (!e && !w) return;
         const int hw = static_cast<int>(bars.h * std::sqrt(static_cast<double>(e + w) / peak));
         const int he = static_cast<int>(hw * (static_cast<double>(e) / (e + w)));
         const int hmin = std::max(hw, ui_.sc(2));
         c.fill_rect({x0, bars.bottom() - hmin, std::max(1, x1 - x0), hmin - he}, with_alpha(t.warn, 200));
         if (he) c.fill_rect({x0, bars.bottom() - he, std::max(1, x1 - x0), he}, t.error);
+    };
+    auto view_marker = [&](double fa, double fb) {
+        const int x0 = bars.x + static_cast<int>(std::clamp(fa, 0.0, 1.0) * bars.w);
+        const int x1 = std::max(x0 + ui_.sc(2), bars.x + static_cast<int>(std::clamp(fb, 0.0, 1.0) * bars.w));
+        // Only over the bars, not over the labels below them.
+        const int h = bars.bottom() - area.y;
+        c.fill_rect({x0, area.y, x1 - x0, h}, with_alpha(t.accent, 40));
+        c.fill_rect({x0, area.y, std::max(1, ui_.sc(1.5f)), h}, t.accent);
+    };
+    auto jump_to_row = [&](int64_t row) {
+        row = std::clamp<int64_t>(row, 0, static_cast<int64_t>(m->size()) - 1);
+        selected_ = row;
+        scroll_ = std::max(0.0, static_cast<double>(row - visible_rows_ / 3));
+        dirty_ = true;
+    };
+    const double frac = std::clamp((ui_.in.mx - bars.x) / static_cast<double>(std::max(1, bars.w)), 0.0, 1.0);
+
+    const int64_t unit = std::max<int64_t>(res.time_unit, 1);
+    const bool by_time = res.time_first != inspect::kNoTime && res.time_last > res.time_first && !res.time_counts.empty() &&
+                         (res.time_last - res.time_first) / unit >= 10;
+    if (by_time) {
+        // ---- time axis
+        const double span = static_cast<double>(res.time_last - res.time_first) + 1;
+        const int64_t buckets = (res.time_last - res.time_first) / unit + 1;
+        const int cols = static_cast<int>(std::clamp<int64_t>(std::min<int64_t>(bars.w / std::max(1, ui_.sc(3)), buckets), 10, 240));
+        std::vector<uint64_t> ce(static_cast<size_t>(cols)), cw(static_cast<size_t>(cols));
+        for (const auto& tc : res.time_counts) {
+            const int k = std::clamp(static_cast<int>((std::max(tc.t, res.time_first) - res.time_first) / span * cols), 0, cols - 1);
+            ce[static_cast<size_t>(k)] += tc.errors;
+            cw[static_cast<size_t>(k)] += tc.warnings;
+        }
+        uint64_t peak = 1;
+        for (int k = 0; k < cols; ++k) peak = std::max<uint64_t>(peak, ce[static_cast<size_t>(k)] + cw[static_cast<size_t>(k)]);
+        const double colw = bars.w / static_cast<double>(cols);
+        for (int k = 0; k < cols; ++k) {
+            column(bars.x + static_cast<int>(k * colw), bars.x + static_cast<int>((k + 1) * colw) - 1, ce[static_cast<size_t>(k)],
+                   cw[static_cast<size_t>(k)], peak);
+        }
+        labels(inspect::format_time(res.time_first), inspect::format_time(res.time_last));
+        // Time of a row: its own, or that of the next row that has one.
+        auto row_time = [&](size_t i) -> int64_t {
+            for (size_t k = i; k < m->size() && k < i + 64; ++k) {
+                if ((*m)[k].time != inspect::kNoTime) return (*m)[k].time;
+            }
+            return inspect::kNoTime;
+        };
+        if (m && !m->empty()) {
+            const size_t ra = std::min(m->size() - 1, static_cast<size_t>(scroll_));
+            const size_t rb = std::min(m->size() - 1, static_cast<size_t>(scroll_) + visible_rows_);
+            const int64_t ta = row_time(ra), tb = row_time(rb);
+            if (ta != inspect::kNoTime && tb != inspect::kNoTime) {
+                view_marker((ta - res.time_first) / span, (tb - res.time_first) / span);
+            }
+        }
+        if (ui_.hovering(area)) {
+            ui_.cursor = Cursor::Hand;
+            const int k = std::clamp(static_cast<int>(frac * cols), 0, cols - 1);
+            const int64_t at = res.time_first + static_cast<int64_t>(span * k / cols);
+            std::string tip = inspect::format_time(at) + "  \xC2\xB7  " + fmt_num(ce[static_cast<size_t>(k)]) + " errors, " +
+                              fmt_num(cw[static_cast<size_t>(k)]) + " warnings  \xC2\xB7  click to jump there";
+            ui_.tooltip_text(tip);
+        }
+        if (ui_.clicked(make_id("timeline"), area) && m && !m->empty()) {
+            const int64_t at = res.time_first + static_cast<int64_t>(span * frac);
+            size_t row = m->size() - 1;
+            for (size_t i = 0; i < m->size(); ++i) {
+                if ((*m)[i].time != inspect::kNoTime && (*m)[i].time >= at) {
+                    row = i;
+                    break;
+                }
+            }
+            jump_to_row(static_cast<int64_t>(row));
+        }
+        return;
     }
-    // current view
-    const auto* m = matches();
+
+    // ---- position in the file
+    labels("start of file", "end of file");
+    uint64_t peak = 1;
+    for (int i = 0; i < inspect::kHistogramBuckets; ++i) peak = std::max<uint64_t>(peak, res.hist_errors[i] + res.hist_warnings[i]);
+    const double bw = bars.w / static_cast<double>(inspect::kHistogramBuckets);
+    for (int i = 0; i < inspect::kHistogramBuckets; ++i) {
+        column(bars.x + static_cast<int>(i * bw), bars.x + static_cast<int>((i + 1) * bw) - 1, res.hist_errors[i],
+               res.hist_warnings[i], peak);
+    }
     if (m && !m->empty()) {
         const size_t a = std::min(m->size() - 1, static_cast<size_t>(scroll_));
         const size_t b = std::min(m->size() - 1, static_cast<size_t>(scroll_) + visible_rows_);
-        const double fa = static_cast<double>((*m)[a].offset) / f->total_bytes;
-        const double fb = static_cast<double>((*m)[b].offset) / f->total_bytes;
-        const int x0 = bars.x + static_cast<int>(fa * bars.w);
-        const int x1 = std::max(x0 + ui_.sc(2), bars.x + static_cast<int>(fb * bars.w));
-        c.fill_rect({x0, area.y, x1 - x0, area.h}, with_alpha(t.accent, 40));
-        c.fill_rect({x0, area.y, std::max(1, ui_.sc(1.5f)), area.h}, t.accent);
+        view_marker(static_cast<double>((*m)[a].offset) / f->total_bytes, static_cast<double>((*m)[b].offset) / f->total_bytes);
     }
     if (ui_.hovering(area)) {
         ui_.cursor = Cursor::Hand;
         ui_.tooltip_text("Errors (red) and warnings (yellow) from the start to the end of the file - click to jump there");
     }
     if (ui_.clicked(make_id("timeline"), area) && m && !m->empty()) {
-        const double frac = std::clamp((ui_.in.mx - bars.x) / static_cast<double>(bars.w), 0.0, 1.0);
         const uint64_t off = static_cast<uint64_t>(frac * f->total_bytes);
         auto it = std::lower_bound(m->begin(), m->end(), off,
                                    [](const inspect::Match& mm, uint64_t o) { return mm.offset < o; });
-        const int64_t row = std::min<int64_t>(static_cast<int64_t>(it - m->begin()), static_cast<int64_t>(m->size()) - 1);
-        selected_ = row;
-        scroll_ = std::max(0.0, static_cast<double>(row - visible_rows_ / 3));
-        dirty_ = true;
+        jump_to_row(static_cast<int64_t>(it - m->begin()));
     }
 }
 
@@ -996,11 +1344,16 @@ void App::draw_list(const Rect& r) {
     const Font& small = ui_.bold();
     c.text_in(small, {head.x, head.y, gutter - ui_.sc(8), head.h}, "LINE", t.faint, 2);
     c.text_in(small, {head.x + gutter + ui_.sc(8), head.y, pill_w, head.h}, "LEVEL", t.faint);
+    // What the shown results are (not what is being typed).
+    const inspect::Options& shown = cur_->options;
     std::string what = fmt_num(f->insights.selected) + " lines";
-    if (!search_.text.empty()) what += " containing \"" + search_.text + "\"";
-    if (level_filter_ == 1) what += ", warnings and errors";
-    if (level_filter_ == 2) what += ", errors only";
-    c.text_in(small, {head.x + gutter + pill_w + ui_.sc(20), head.y, head.w - gutter - pill_w - ui_.sc(40), head.h}, what, t.faint);
+    if (!shown.search.empty()) what += " containing \"" + shown.search[0] + "\"";
+    if (!shown.regex.empty()) what += " matching /" + shown.regex[0] + "/";
+    if (shown.min_level == Level::Warning) what += ", warnings and errors";
+    if (shown.min_level == Level::Error) what += ", errors only";
+    const Rect what_r{head.x + gutter + pill_w + ui_.sc(20), head.y, head.w - gutter - pill_w - ui_.sc(40), head.h};
+    if (!search_error_.empty()) c.text_in(small, what_r, "Regular expression: " + search_error_, t.error);
+    else c.text_in(small, what_r, what, t.faint);
 
     const Rect body{panel.x + 1, head.bottom(), panel.w - 2 - ui_.sc(12), panel.bottom() - head.bottom() - 1};
     const Rect track{body.right(), body.y + ui_.sc(4), ui_.sc(12), body.h - ui_.sc(8)};
@@ -1031,7 +1384,7 @@ void App::draw_list(const Rect& r) {
 
     c.push_clip(body);
     const int64_t first = static_cast<int64_t>(scroll_);
-    const std::string needle = search_.text;
+    const auto& marks = bookmarks();
     for (int64_t row = first; row < std::min(n, first + visible_rows_ + 1); ++row) {
         const inspect::Match& mt = (*m)[static_cast<size_t>(row)];
         const int y = body.y + static_cast<int>(row - first) * rh;
@@ -1047,7 +1400,11 @@ void App::draw_list(const Rect& r) {
             ui_.focus = 0;
             dirty_ = true;
         }
-        // line number
+        // line number, bookmark mark
+        if (marks.count(mt.line)) {
+            const int bs = ui_.sc(12);
+            icons::bookmark(c, {rr.x + ui_.sc(6), y + (rh - bs) / 2, bs, bs}, t.accent);
+        }
         c.text_in(mono, {rr.x, y, gutter - ui_.sc(8), rh}, std::to_string(mt.line), sel ? t.dim : t.faint, 2);
         // level pill
         if (mt.level != Level::None) {
@@ -1061,31 +1418,19 @@ void App::draw_list(const Rect& r) {
         const int tx = rr.x + gutter + pill_w + ui_.sc(20);
         const int baseline = y + (rh - (mono.ascent() + mono.descent())) / 2 + mono.ascent();
         const int text_right = rr.right() - ui_.sc(8);
-        if (!needle.empty()) {
-            // highlights stop where the text is cut off ("...")
+        if (hl_) {
+            // Same hits as the search found (text, regex); highlights stop
+            // where the text is cut off ("...").
             const bool cut = tx + mono.width(text) > text_right;
             const int hl_right = cut ? text_right - mono.width("\xE2\x80\xA6") : text_right;
-            size_t from = 0;
-            for (int k = 0; k < 16; ++k) {
-                size_t pos = std::string::npos;
-                for (size_t i = from; i + needle.size() <= text.size(); ++i) {
-                    bool eq = true;
-                    for (size_t j = 0; j < needle.size() && eq; ++j) {
-                        const auto a = static_cast<unsigned char>(text[i + j]), b = static_cast<unsigned char>(needle[j]);
-                        eq = case_sensitive_ ? a == b : inspect::ascii_upper(a) == inspect::ascii_upper(b);
-                    }
-                    if (eq) {
-                        pos = i;
-                        break;
-                    }
-                }
-                if (pos == std::string::npos) break;
-                const int hx = tx + mono.width(std::string_view(text).substr(0, pos));
-                const int hw = mono.width(std::string_view(text).substr(pos, needle.size()));
+            int k = 0;
+            for (const auto& [hb, he] : hl_->spans(text.data(), text.size())) {
+                if (++k > 32 || hb >= text.size()) break;
+                const int hx = tx + mono.width(std::string_view(text).substr(0, hb));
                 if (hx >= hl_right) break;
+                const int hw = std::max(mono.width(std::string_view(text).substr(hb, he - hb)), ui_.sc(2));
                 const int hr = std::min(hx + hw, hl_right);
                 c.fill_round_rect({hx - 1, y + ui_.sc(3), hr - hx + 2, rh - ui_.sc(6)}, ui_.sc(3), t.hit);
-                from = pos + needle.size();
             }
         }
         const Color tc = mt.level >= Level::Error ? mix(t.text, t.error, 0.25f) : mt.level == Level::Warning ? mix(t.text, t.warn, 0.15f)
@@ -1156,6 +1501,16 @@ void App::draw_detail(const Rect& r) {
                    Ui::ButtonKind::Ghost, icons::copy) &&
         win_) {
         win_->set_clipboard(line_text(mt.offset));
+    }
+    {
+        const bool marked = bookmarks().count(mt.line) > 0;
+        const int mw = ui_.sc(128);
+        const Rect br{head.right() - bw - ui_.sc(88) - mw, head.y + ui_.sc(4), mw, ui_.sc(30)};
+        if (ui_.button(make_id("detail-mark"), br, marked ? "Bookmarked" : "Bookmark",
+                       marked ? Ui::ButtonKind::Primary : Ui::ButtonKind::Ghost, icons::bookmark)) {
+            toggle_bookmark();
+        }
+        if (ui_.hovering(br)) ui_.tooltip_text("Ctrl+B  \xC2\xB7  F2 / Shift+F2: next / previous bookmark");
     }
     (void)f;
 

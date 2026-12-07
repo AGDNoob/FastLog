@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,9 +38,10 @@ public:
     // Handles `in` and draws one frame. Returns true if the app changed
     // state and should be drawn again right away.
     bool frame(Canvas& canvas, const Input& in, int scale_percent);
-    // True while something animates or waits (analysis, search debounce):
-    // the main loop should wake up periodically.
-    bool needs_tick() const;
+    // How soon the main loop should wake up without input, in ms: while
+    // something animates or waits (analysis, search debounce, live mode);
+    // -1 = only on input.
+    int tick_ms() const;
     bool busy() const; // analysis queued or running
     Cursor cursor() const { return ui_.cursor; }
 
@@ -48,6 +50,13 @@ public:
     void set_search(const std::string& s);
     void set_level_filter(int f); // 0 all, 1 warnings+, 2 errors
     void select_row(int64_t row);
+    void set_regex(bool on) { regex_ = on; }
+    void bookmark_selected() { toggle_bookmark(); }
+    // Saves the shown lines (see export_lines); returns the status message.
+    std::string export_shown() {
+        export_lines();
+        return notice_;
+    }
     void show_browser(const std::string& dir);
 
 private:
@@ -92,6 +101,16 @@ private:
     void load_browser_dir(const std::string& dir);
     Color level_color(inspect::Level l) const;
 
+    // bookmarks (line -> file offset) of the shown file
+    std::map<uint64_t, uint64_t>& bookmarks();
+    void toggle_bookmark();
+    void jump_bookmark(int dir); // next (+1) / previous (-1) among the shown rows
+    void go_to_line(uint64_t line, uint64_t offset);
+    void export_lines();
+    void check_live();
+    int64_t row_of_offset(uint64_t offset) const; // -1 if not among the shown rows
+    void notify(const std::string& s, bool error = false);
+
     Ui ui_;
     Window* win_ = nullptr;
     Canvas* c_ = nullptr;
@@ -116,9 +135,26 @@ private:
     std::string requested_search_;
     std::chrono::steady_clock::time_point search_edited_;
     bool search_pending_ = false;
-    bool case_sensitive_ = false, whole_word_ = false;
+    bool case_sensitive_ = false, whole_word_ = false, regex_ = false;
+    std::string search_error_; // the regex doesn't compile
     int level_filter_ = 0;
     bool auto_filter_ = false; // filter was chosen by open(), not the user
+
+    // Hits of the shown results' search, for highlighting.
+    std::unique_ptr<inspect::Query> hl_query_;
+    std::unique_ptr<inspect::Highlighter> hl_;
+
+    // Live mode: analyze again when the files change.
+    bool live_ = false;
+    bool keep_view_ = false; // the next results are a refresh: keep the position
+    std::chrono::steady_clock::time_point live_checked_;
+
+    std::unordered_map<std::string, std::map<uint64_t, uint64_t>> bookmarks_; // per file
+    uint64_t jump_offset_ = UINT64_MAX; // select this line once results arrive
+
+    std::string notice_; // status bar message (export)
+    bool notice_error_ = false;
+    std::chrono::steady_clock::time_point notice_at_;
 
     double scroll_ = 0;      // first visible row
     int64_t selected_ = -1;

@@ -1,9 +1,14 @@
 # FastLog
 
-Log analyzer for files of any size: finds errors and warnings, searches, groups the most
-frequent problems, shows where in the file they are. ~8 GB/s with full analysis on files
-already in RAM (Ryzen 5 5600X), SSD speed otherwise. One small binary, as a command line
-tool and as a window, for Windows and Linux.
+FastLog reads log files of any size and tells you what is in them: how many errors and
+warnings, which problems come up most often, when they happened, and which lines match
+what you are looking for. It comes as a command line program (`fastlog`) and as a window
+(`fastlog-gui`), for Windows and Linux. Both are single small binaries without runtime
+dependencies.
+
+On the test machine below, a 1.47 GB log that is already in RAM is analyzed in about
+0.2 seconds. A log that has to come from the SSD first takes as long as the SSD needs to
+deliver it.
 
 ![FastLog window](docs/screenshot.png)
 
@@ -15,15 +20,46 @@ $ fastlog --errors server.log
 ...
 ```
 
+## Contents
+
+- [The programs](#the-programs)
+- [Installation](#installation)
+- [Command line](#command-line)
+- [The window](#the-window)
+- [Checking for updates](#checking-for-updates)
+- [Performance and test hardware](#performance-and-test-hardware)
+- [How it works](#how-it-works)
+- [Source files](#source-files)
+
+## The programs
+
+| File | What it is |
+| ---- | ---------- |
+| `fastlog` / `fastlog.exe` | Command line program. Statistics, filtering, search, summaries, JSON, following a growing log. Everything below under "Command line". |
+| `fastlog-gui` / `fastlog-gui.exe` | The window. Same analysis, shown as an overview with a filterable line list, timeline, bookmarks and export. |
+| `FastLog_Setup_v<version>_Windows.exe` | Windows installer (NSIS). Installs both programs to `C:\Program Files\FastLog`, adds that folder to the system `PATH`, and creates Start menu entries: "FastLog" (the window), "FastLog (command line)" (a console with `fastlog --help`), "Check for Updates" (`fastlog --update`) and "Uninstall". |
+| `install-linux.sh` | Linux install script. Downloads the command line binary from the latest GitHub release to `/usr/local/bin/fastlog` (needs `sudo` and curl or wget). It does not install the window. |
+
+The command line program and the window share the analysis code (`src/analyzer.cpp`,
+`src/inspect/`, `src/kernel/`), so both give the same counts for the same file.
+
 ## Installation
 
-**Windows:** run the installer from `dist/`. It installs `fastlog-gui.exe` (the window,
-in the Start menu as "FastLog") and `fastlog.exe` (command line, added to PATH). No
-dependencies.
+**Windows:** run the installer from the release page. It needs administrator rights
+because it writes to `Program Files` and the system `PATH`. Open a new console afterwards
+so the changed `PATH` is picked up. Without the installer, both `.exe` files can be copied
+anywhere and started from there; they only need DLLs that come with Windows.
 
-**Linux:** both programs are single static binaries -- copy them anywhere, they run on
-every x86-64 distribution regardless of its glibc. `fastlog-gui` needs an X server
-(Xorg, or XWayland, which every Wayland desktop has); no toolkit, no libX11.
+**Linux:** both programs are static binaries. Copy them anywhere (for example
+`~/.local/bin` or `/usr/local/bin`) and make them executable. They run on any x86-64
+distribution, independent of its glibc version. The window needs an X server: Xorg, or
+XWayland, which every Wayland desktop provides. It does not use GTK, Qt or libX11.
+
+Or with the script (command line program only):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AGDNoob/FastLog/main/install-linux.sh | sudo bash
+```
 
 **From source:**
 
@@ -31,284 +67,604 @@ every x86-64 distribution regardless of its glibc. `fastlog-gui` needs an X serv
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build
-# Linux release binaries:  -DFASTLOG_STATIC=ON
-# menu entry + icon:       cmake --install build
 ```
 
-On Windows (MinGW) the runtime is linked statically, so the .exe files need only DLLs
-that ship with Windows. Requires C++17 and CMake 3.16+.
+| CMake option | Effect |
+| ------------ | ------ |
+| `-DFASTLOG_STATIC=ON` | Linux: fully static binaries (used for releases) |
+| `-DFASTLOG_PORTABLE=ON` | Build without the x86 SIMD code paths, as on ARM64. Used to test that configuration on x86. |
+| `cmake --install build` | Linux: also installs a menu entry and the icon |
 
-## The window
-
-`fastlog-gui [files or folders]`, or open/drop files later.
-
-- **Overview** (left): errors and warnings at a glance, lines per level, the most
-  frequent problems ("top issues", numbers replaced by `#` so `timeout after 3s` and
-  `timeout after 5s` count as one), and which error keywords occur how often. Clicking
-  any of them filters the list.
-- **Search** with match case / whole word, combined with a level filter
-  (All lines / Warnings + / Errors). Big files open on "Warnings +".
-- **Timeline**: where in the file the errors (red) and warnings (yellow) are; click to
-  jump there.
-- **Line list**: virtual, so 2 million matching lines scroll like 20. Search hits are
-  highlighted.
-- **Detail**: the selected line in full, with the lines around it.
-- **Folders**: every text file below, the one with the most problems first.
-
-Keys: `Ctrl+O` open file, `Ctrl+D` open folder, `Ctrl+F` search, `F5` analyze again,
-arrows / PgUp / PgDn / Home / End move the selection, `Ctrl+C` copies the selected line,
-`Esc` clears the search / selection.
-
-How it is built: a software renderer draws every frame into a pixel buffer (anti-aliased
-shapes, glyph atlases of DejaVu Sans/Mono generated at build-tool time and compiled in,
-100-200 % display scaling); the platform layer only shows that buffer and reports input.
-On Windows that is user32/gdi32; on Linux it speaks the X11 wire protocol over the
-socket itself (`src/platform/linux/window.cpp`, ~1100 lines including clipboard and
-drag and drop), which is what allows a fully static Linux binary. Analysis runs on a
-background thread, the window stays responsive. Release binary: ~2.2 MB (Windows),
-~3 MB static (Linux), ~30 MB RAM with a 27 MB log open.
+Requires a C++17 compiler (GCC or MinGW-w64; MSVC is not tested) and CMake 3.16 or newer.
+On Windows the C++ runtime is linked statically.
 
 ## Command line
 
 ```text
 fastlog [options] <path>...
+```
 
-fastlog server.log                  # statistics + error/warning counts
-fastlog logs/                       # all text files, recursively
-fastlog -E server.log               # error lines (with line numbers)
-fastlog -W logs/ -C 2               # warnings and errors, 2 lines of context
-fastlog -e timeout -e refused x.log # lines containing either
-fastlog -E -e disk -x tmp x.log     # error lines mentioning disk, but not tmp
-fastlog -s server.log               # report: levels, keywords, top issues, timeline
-fastlog -c -e "user 42" logs/       # count per file
-fastlog --json -E server.log        # for scripts
+Paths can be files or folders. Folders are searched recursively for text files; `.gz`
+files are included. Without options FastLog prints statistics and the number of errors
+and warnings for each file.
+
+### Examples
+
+```text
+fastlog server.log                          statistics, errors and warnings per file
+fastlog logs/                               the same for every text file below logs/
+fastlog -E server.log                       error lines, with line numbers
+fastlog -W -C 2 logs/                       warnings and errors, 2 lines of context each
+fastlog -e timeout -e refused app.log       lines containing "timeout" or "refused"
+fastlog -e disk -a full -x tmp app.log      lines with "disk" and "full", but not "tmp"
+fastlog -r "user_id=\d{4,}" app.log         regular expression
+fastlog -o -r "blk_-?\d+" hdfs.log          only the matched parts, one per line
+fastlog -E --since "2026-12-07 14:00" app.log      errors from 14:00 on
+fastlog -W --since -2h app.log              warnings and errors of the last two hours
+fastlog --where "status>=500" access.log    lines whose status field is 500 or more
+fastlog --where "latency_ms>250" --where user=alice app.log
+fastlog -s server.log                       report: levels, most frequent problems, timeline
+fastlog -c -e "user 42" logs/               number of matching lines per file
+fastlog -l -E logs/                         names of files that contain errors
+fastlog -E --merge a.log b.log c.log        errors of all three files, in time order
+fastlog -E app.log.3.gz                     compressed logs are read directly
+fastlog --glob "*.log" --glob "!debug*" logs/      only some files of a folder
+fastlog -f -E app.log                       follow: print new errors as they are written
+fastlog --json -E server.log                for scripts
+fastlog --save-baseline known.txt yesterday.log    remember today's kinds of problems
+fastlog --baseline known.txt today.log      ... and mark the ones that are new
 ```
 
 ### Options
 
-| Option | Description |
-| ------ | ----------- |
-| `-e`, `--search TEXT` | Lines containing TEXT (repeatable: any of them) |
-| `-x`, `--exclude TEXT` | Leave out lines containing TEXT (repeatable) |
-| `-E`, `--errors` | Error lines (see below) |
-| `-W`, `--warnings` | Warnings and errors |
-| `--level LEVEL` | Lines at LEVEL or worse: trace, debug, info, warn, error, fatal |
-| `--all` | Every line (with `-x`: every line except those) |
-| `-s`, `--summary` | Report: lines per level, keyword counts, most frequent errors/warnings, where in the file |
-| `-i` / `-S` | Ignore case / match case (default: smart case -- insensitive unless TEXT has capitals) |
-| `-w`, `--word` | TEXT must be a whole word |
-| `-c`, `--count` | Only the number of matching lines per file |
-| `-l`, `--files-with-matches` | Only the names of files with matches |
-| `-m`, `--max-count N` | At most N matching lines per file |
-| `-A N`, `-B N`, `-C N` | Context lines after / before / around each match |
-| `--top N` | Groups shown by `--summary` (default 10) |
-| `--json` | JSON output |
-| `--color WHEN` | auto (default), always, never |
-| `--flat` | Disable recursive directory scanning |
-| `-j N`, `--threads N` | Worker threads (default: all logical cores, max 256) |
-| `--time` | Print elapsed time and throughput to stderr |
-| `--` | Treat all following arguments as paths |
-| `-h`, `--help` / `-v`, `--version` / `--update` | Help / version / check GitHub for new releases |
+**Selecting lines.** When several of these are given, a line must meet all of them.
 
-Short flags can be bundled (`-ic`), flags can go anywhere. Exit status like grep: 0 =
-something matched (or plain statistics ran fine), 1 = nothing matched or a file could not
-be read, 2 = usage error.
+| Option | Meaning |
+| ------ | ------- |
+| `-e`, `--search TEXT` | Lines containing TEXT. Repeated: any of them. |
+| `-r`, `--regex RE` | Lines matching the regular expression RE (syntax below). Repeated: any of them. `-e` and `-r` can be mixed; a line then needs one hit from either. |
+| `-a`, `--and TEXT` | Lines that also contain TEXT. Repeated: all of them. |
+| `-x`, `--exclude TEXT` | Leave out lines containing TEXT. Repeatable. |
+| `--where COND` | Field condition (below). Repeatable, all must hold. |
+| `-E`, `--errors` | Error lines (see "What counts as an error"). |
+| `-W`, `--warnings` | Warnings and errors. |
+| `--level LEVEL` | LEVEL or worse: `trace`, `debug`, `info`, `warn`, `error`, `fatal`. |
+| `--since TIME`, `--until TIME` | Only lines whose timestamp is in this range (formats below). Lines without a timestamp of their own use the one of the entry they belong to. |
+| `--all` | Every line. Together with `-x`: every line except those. |
 
-In directory mode, files are named by their path relative to the directory, so
-`a/app.log` and `b/app.log` stay distinguishable.
+**Matching.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `-i`, `--ignore-case` | Ignore case. |
+| `-S`, `--case-sensitive` | Match case exactly. |
+| | Default without either: ignore case, unless the search text contains a capital letter. |
+| `-w`, `--word` | The text must be a whole word (`-e err` then does not match "error"). |
+
+**Output.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `-c`, `--count` | Only the number of selected lines per file. |
+| `-l`, `--files-with-matches` | Only the names of files with selected lines. |
+| `-o`, `--only-matching` | Only the matched parts of each line, one per output line. Needs `-e`, `-r` or `-a`. |
+| `-m`, `--max-count N` | At most N lines per file. |
+| `-A N`, `-B N`, `-C N` | N lines of context after / before / around each line. |
+| `--merge` | Selected lines of all files in one list, sorted by their timestamp. Lines without a timestamp stay behind the line above them. Each line is prefixed with its file name. |
+| `-s`, `--summary` | Report per file: lines per level, keyword counts, the most frequent errors and warnings (grouped, see below), and when they happened. |
+| `--top N` | Number of groups shown by `--summary` (default 10). |
+| `--save-baseline FILE` | Write the error/warning groups to FILE (one pattern per line, plain text). Implies `--summary`. |
+| `--baseline FILE` | Compare with a stored baseline: groups that are not in FILE are listed first and marked `NEW`, and the summary says how many there are. Implies `--summary`. |
+| `--json` | JSON instead of text. |
+| `--color WHEN` | `auto` (default: when writing to a terminal), `always`, `never`. |
+| `--no-multiline` | Treat every line on its own (see "Multi-line entries"). |
+
+**Following a growing log.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `-f`, `--follow` | Print the last selected lines, then new ones as they are written, until Ctrl+C. Without a filter: every line. Works with several files at once. |
+| `--tail N` | How many lines to print first (default 10). |
+
+FastLog checks the files four times a second. If a file gets shorter or its first bytes
+change (log rotation: the old file was moved away and a new one started), it starts
+reading the new file from the beginning and says so on stderr. `--follow` cannot be
+combined with `-c`, `-l`, `--summary`, `--json` or `--merge`, and does not take `.gz`
+files.
+
+**Files.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `--glob PATTERN` | In folders, only files whose path (relative to the folder) matches PATTERN. `!PATTERN` leaves files out. Repeatable. `*` and `?` do not cross `/`; `**` does; `[a-z]` and `[!a-z]` are character sets. A pattern without `/` is matched against the file name alone. |
+| `--flat` | Do not descend into subfolders. |
+
+Files given directly on the command line are always read, `--glob` only filters what is
+found in folders.
+
+**General.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `-j`, `--threads N` | Worker threads (default: all logical cores, at most 256). |
+| `--time` | Print elapsed time and throughput to stderr. |
+| `-h`, `--help` | Help. |
+| `-v`, `--version` | Version. |
+| `--update` | Check whether a newer version has been released (see "Checking for updates"). |
+| `--` | Treat all following arguments as paths. |
+
+Short options can be bundled (`-ic`), a value can follow directly (`-C3`, `-eERROR`), and
+long options also take `--option=value`. Options may stand before or after the paths.
+
+Exit status, as with grep:
+
+| Status | Statistics and `--summary` | Selecting lines (`-e`, `-E`, `-c`, `-l`, ...) |
+| ------ | -------------------------- | --------------------------------------------- |
+| 0 | all files were read | at least one line was selected, no errors |
+| 1 | a file could not be read | no line was selected |
+| 2 | invalid arguments | invalid arguments, or a file could not be read |
+
+A file that cannot be read (or a damaged `.gz`) is reported on stderr; the results of
+the other files are still printed.
+
+In folder mode, files are named by their path relative to the folder, so `a/app.log` and
+`b/app.log` stay apart.
 
 ### What counts as an error
 
 1. **The level field**, if the line has one: `ERROR`, `FATAL`, `CRITICAL`, `SEVERE`,
-   `PANIC`, `EMERG`, `ALERT`, `WARN(ING)`, `INFO`, `NOTICE`, `DEBUG`, `TRACE`, `VERBOSE`
-   in any case, as a word of its own and in a position where log formats put it (after a
-   timestamp, in brackets, `level=error`, `"level":"error"`). "error" in the middle of a
-   sentence is not taken as the line's level.
-2. **Lines without a level** (stack traces, output of other programs): error keywords --
-   exception, traceback, fail(ed), fatal, panic, segfault, core dumped, denied, refused,
-   abort, crash, corrupt, out of memory, unreachable, error -- and warning keywords --
-   warn, timeout, timed out, deprecated, retry, unable to, cannot, invalid. "no error" /
-   "0 errors" don't count. This is a heuristic: a level-less line like "the error handler
-   was registered" counts as an error.
+   `PANIC`, `EMERG`, `ALERT`, `WARN`, `WARNING`, `INFO`, `NOTICE`, `DEBUG`, `TRACE`,
+   `VERBOSE`, in any case, as a word of its own and in a position where log formats put
+   it: after a timestamp, in brackets, as `level=error` or as `"level":"error"`. The word
+   "error" in the middle of a sentence is not taken as the level.
+2. **Lines without a level** (stack traces, output of other programs) are classified by
+   keywords. Error keywords: exception, traceback, fail(ed), fatal, panic, segfault,
+   core dumped, denied, refused, abort, crash, corrupt, out of memory, unreachable,
+   error. Warning keywords: warn, timeout, timed out, deprecated, retry, unable to,
+   cannot, invalid. "no error" and "0 errors" do not count. This is a heuristic: a
+   level-less line like "the error handler was registered" counts as an error.
 
 A line with an explicit `INFO` level stays info even if it says "exception"; the keyword
-counts still show it.
+counts in the summary still include it.
+
+### Grouping (the "top issues")
+
+For `--summary`, the window's overview and the baseline, error and warning lines are
+grouped by their text, with every word that contains a digit replaced by `#` (numbers,
+IDs, hex values, times, sizes). So `ERROR timeout after 3s on node 12` and
+`ERROR timeout after 5s on node 7` are one group, `ERROR timeout after # on node #`, with
+a count and the first and last line where it occurs. If the line has a level field, the
+pattern starts there, so the timestamp in front is not part of it.
+
+### Multi-line entries
+
+A Java stack trace or a wrapped message is one log entry spread over several lines.
+FastLog treats a line as the continuation of the entry above it when that line
+
+- starts with a space or tab,
+- starts with `Caused by`, `Suppressed:` or `...`,
+- looks like an exception line (`java.io.IOException: ...`) and the entry above is a
+  warning or error, or
+- has no timestamp and no level of its own while the entry above has a timestamp, and
+  does not contain error keywords that would make it worse than that entry.
+
+A continuation line gets the level and the timestamp of its entry. With `--errors`, the
+lines of a stack trace below an error line are therefore printed with it, and
+`--since`/`--until` keep or drop them together with their first line. `--no-multiline`
+turns this off.
+
+Limit: large files are analyzed in chunks on several threads. A chunk looks back 64 KB
+to find out whether it starts in the middle of an entry. An entry whose first line is
+more than 64 KB before a chunk boundary is not continued across it (this needs a single
+entry of over 64 KB, which is rare).
+
+### Timestamps
+
+Recognized anywhere in the first 64 bytes of a line, so a prefix like `[`, `<13>`, an IP
+address or a JSON key does not matter:
+
+| Format | Example |
+| ------ | ------- |
+| ISO 8601 / RFC 3339 | `2026-12-07T10:15:30.123Z`, `2026-12-07 10:15:30,123 +0100` |
+| with slashes | `2026/12/07 10:15:30` |
+| Apache / nginx | `07/Dec/2026:10:15:30 +0100` |
+| syslog (no year) | `Dec  7 10:15:30` |
+| German date | `07.12.2026 10:15:30` |
+| HDFS | `081109 203615` (yyMMdd HHmmss) |
+| glog (no year) | `I1207 10:15:30.123456` |
+| Unix time | `1765102530` (seconds) or `1765102530123` (milliseconds) |
+
+Time zones are not converted: a time is taken as written. Lines of one log therefore
+compare correctly, and `--since`/`--until` are in the same clock as the log. Formats
+without a year get the current year.
+
+Values for `--since` and `--until`:
+
+| Value | Meaning |
+| ----- | ------- |
+| `2026-12-07` | that day (`--since`: from 00:00, `--until`: up to 23:59:59) |
+| `"2026-12-07 14:30"` or `2026-12-07T14:30:15` | that moment (`--until` with minutes only: up to the end of that minute) |
+| `14:30` | today at that time |
+| `-30m`, `-2h`, `-1d` | that long before now (local time) |
+
+### Field conditions (`--where`)
+
+`--where` finds a field in the line as `key=value`, `key: value` or `"key": value` (JSON),
+so the same condition works for logfmt, JSON lines and most key/value formats. Values may
+be quoted.
+
+| Condition | Meaning |
+| --------- | ------- |
+| `status=500`, `user=alice` | equal (text: ignoring case) |
+| `status!=200` | not equal |
+| `latency_ms>250`, `>=`, `<`, `<=` | numeric comparison; a unit after the number is ignored, so `"250ms"` counts as 250 |
+| `msg~timeout` | field value contains the text |
+| `msg!~debug` | field value does not contain it |
+| `trace_id` | the field is present |
+
+A line without the field does not match (except for `!=` and `!~`, which also require the
+field to be present).
+
+### Regular expressions (`-r`)
+
+FastLog has its own regex engine. Patterns become an automaton that runs in time linear
+to the line length, so there are no patterns that take exponential time. Supported:
+
+```text
+literals, .   [abc] [^a-z] [[:digit:]]   \d \w \s \D \W \S
+* + ? {n} {n,} {n,m}        (a trailing ? for lazy matching is accepted and ignored)
+( )  (?: )  (?i)  (?i: )  |
+^ $ (start / end of the line)  \b \B  \A \z
+\t \n \r \xHH \x{HHHH} \uHHHH, any other punctuation escaped with \
+```
+
+Not supported: backreferences and lookaround. Case-insensitive matching (`-i`, `(?i)`)
+folds ASCII letters only. With `-o`, the leftmost-longest match is printed.
+
+Regexes are fast when they contain literal text: FastLog extracts strings that every
+match must contain (from `connection (refused|reset)` that is `connection `), looks for
+those with the multi-literal search first, and runs the automaton only on lines that
+contain one. A pattern like `\d+` without any literal runs the automaton on every line.
+
+### Compressed files
+
+`.gz` files are recognized by their content (not only by the name), decompressed to a
+temporary file and analyzed like any other file. FastLog has its own inflate
+implementation, so no zlib is needed. Files made of several gzip members
+(`cat a.gz b.gz > c.gz`) are read completely, and the checksum of each member is checked;
+a damaged file gives an error message instead of wrong counts. The temporary files are
+deleted when the program ends. Decompression runs on one thread: a 200 MB log
+compressed to 19 MB takes about 0.28 s including the search, on the test machine.
+
+### JSON
+
+`--json` prints one object per run with a `files` array. Each file has its statistics
+(lines, bytes, encoding, line endings, ...) and, depending on the mode, the selected
+lines (`matches` with `line`, `text` and, if the line has one, `time`), the level counts,
+the groups (with `"new": true/false` when a baseline is used) and the timeline. Strings
+are valid UTF-8; 8-bit text is converted from Windows-1252.
+
+## The window
+
+```text
+fastlog-gui [files or folders]
+```
+
+Files and folders can also be opened later (Ctrl+O, Ctrl+D, or by dropping them on the
+window).
+
+- **Overview** (left): errors and warnings, lines per level, the most frequent problems
+  (the groups described above) and the error keywords with their counts. Clicking any of
+  them filters the line list.
+- **Search** with three switches: match case (`Aa`), whole word, and regular expression
+  (`.*`). An invalid regex is reported in the header of the line list. The search combines
+  with the level filter (All lines / Warnings + / Errors). Inputs over 1 MB open with
+  "Warnings +" selected; if there are no warnings, the window switches to all lines.
+- **Timeline**: when the errors (red) and warnings (yellow) happened. If the log has
+  timestamps, the bars are spread over time with a time axis below; otherwise over the
+  position in the file. Clicking a bar jumps to that place.
+- **Line list**: virtual, so 2 million matching lines scroll like 20. Search hits are
+  highlighted.
+- **Detail** (bottom): the selected line in full, with the lines around it.
+- **Folders**: every text file below the opened folder, the one with the most problems
+  first.
+- **Bookmarks**: Ctrl+B or the button in the detail pane marks the selected line. Marked
+  lines have an icon in the list and appear in the sidebar; F2 and Shift+F2 jump to the
+  next and previous one, a right click in the sidebar removes one. Bookmarks are kept per
+  file while the window is open, not saved.
+- **Export** (button at the top or Ctrl+S): writes the lines currently shown (after
+  search and filter) to `<logname>.fastlog-<date>-<time>.txt` next to the log, or into the
+  current folder if the log's folder is not writable. The status bar says where.
+- **Live** (button at the top): checks once a second whether an opened file has changed
+  size and analyzes it again. The selection and scroll position stay; if the list was
+  scrolled to the end, it stays at the end, so new lines appear as they are written.
+
+Keys:
+
+| Key | Action |
+| --- | ------ |
+| Ctrl+O | Open file |
+| Ctrl+D or Ctrl+Shift+O | Open folder |
+| Ctrl+F | Search |
+| F5 | Analyze again |
+| Up / Down / PgUp / PgDn / Home / End | Move the selection |
+| Ctrl+C | Copy the selected line |
+| Ctrl+B | Set or remove a bookmark |
+| F2 / Shift+F2 | Next / previous bookmark |
+| Ctrl+S | Export the shown lines |
+| Esc | Clear the search (when the search field has focus), otherwise the selection |
+
+The window also accepts a few options that are mainly used for tests and screenshots:
+`--search TEXT`, `--regex`, `--filter 0|1|2`, `--select N`, `--size WxH`, `--scale PERCENT`,
+`--screenshot FILE.png` (draws one frame into a PNG and exits) and `--threads N`.
+
+How it is built: a software renderer draws every frame into a pixel buffer (anti-aliased
+shapes, glyph atlases of DejaVu Sans and DejaVu Sans Mono that are generated by
+`tools/fontgen.cpp` and compiled in, 100 to 200 % display scaling). The platform layer
+only shows that buffer and reports input. On Windows that is user32/gdi32. On Linux the
+program speaks the X11 protocol over the socket itself (`src/platform/linux/window.cpp`,
+including clipboard and drag and drop), which is what makes a fully static Linux binary
+possible. The analysis runs on background threads, so the window stays responsive while
+a large file is read. File sizes on Windows: about 2.5 MB for `fastlog-gui.exe` and
+1.8 MB for `fastlog.exe`. With a 27 MB log open the window uses about 30 MB of RAM.
+
+## Checking for updates
+
+`fastlog --update` (on Windows also the Start menu entry "Check for Updates") asks the
+GitHub API for the latest release of `AGDNoob/FastLog`
+(`https://api.github.com/repos/AGDNoob/FastLog/releases/latest`) and compares its version
+number with its own:
+
+- newer release: prints the version and the download link,
+- same version: says so,
+- the running version is newer than the release (a development build): says so,
+- no answer: prints the reason (no connection, timeout after 10 seconds, HTTP status such
+  as 404 when there is no release yet or 403/429 when GitHub's rate limit is reached) and
+  exits with status 1.
+
+It only reports; it does not download or install anything. Version numbers are compared
+numerically, so 1.10.0 counts as newer than 1.9.0, and a leading `v` in the release tag
+does not matter. On Windows the request goes through WinINet (part of Windows, uses the
+system proxy settings). On Linux it calls `curl`; if curl is not installed, the message
+says so.
+
+## Performance and test hardware
+
+All numbers were measured on one machine:
+
+| Part | |
+| ---- | - |
+| CPU | AMD Ryzen 5 5600X (6 cores, 12 threads, AVX2) |
+| RAM | 2 x 16 GB DDR4-3200, dual channel |
+| SSD | Kingston NV1 NVMe, 500 GB, about 1.8 GB/s sequential read |
+| OS | Windows 11; Linux numbers from Ubuntu in WSL2 on the same machine |
+| Test file | `HDFS.log` from the Loghub collection, 1.58 GB (1.47 GiB), 11.2 million lines |
+
+### Two kinds of measurement: file in RAM, file on the SSD
+
+When a file has been read once, the operating system keeps it in RAM (the file cache, on
+Linux the page cache). Reading it again then costs no disk access at all. Earlier versions
+of this README gave one number, "1.4 GB/s on NVMe", without saying which case it was. That
+number was close to the SSD's limit, so it said more about the SSD than about FastLog.
+
+The numbers are now split:
+
+- **File in RAM** (warm): the file was read just before. This measures FastLog itself:
+  reading from the cache, analysis, threads. This is the normal case when you look at
+  the same log several times, or at a log that is still being written.
+- **File on the SSD** (cold): the file is not in RAM. On Windows the file was copied
+  without using the cache before each run, on Linux the page cache was dropped. Here
+  the SSD is the limit, and FastLog cannot be faster than the SSD.
+
+### File in RAM
+
+`fastlog --time` (time of the analysis, without process start), median of 5 runs,
+Windows 11, 12 threads. GB/s here means 10^9 bytes per second, as `--time` prints it:
+
+| Command | Time | Throughput |
+| ------- | ---- | ---------- |
+| `fastlog HDFS.log` (statistics, levels, keywords) | 200 ms | 7.9 GB/s |
+| `fastlog -c -E HDFS.log` | 184 ms | 8.6 GB/s |
+| `fastlog -s HDFS.log` (summary with grouping and timeline) | 224 ms | 7.0 GB/s |
+| `fastlog -c -e blk_-1608999687919862906 HDFS.log` (269 lines) | 130 ms | 12 GB/s |
+| `fastlog -c -e PacketResponder -a terminating HDFS.log` (1.7 million lines) | 146 ms | 11 GB/s |
+| `fastlog -c -r "blk_-?[0-9]+" HDFS.log` (11.2 million lines) | 230 ms | 6.9 GB/s |
+| `fastlog -c --since 2008-11-10 --until "2008-11-10 12:00" HDFS.log` (2.3 million lines) | 210 ms | 7.5 GB/s |
+| statistics only, version 1.0.x (before levels and keywords existed) | 92 ms | 17 GB/s |
+
+The match counts were checked against `grep -c`. A search with `-e`, `-r` or `-a` and no
+level filter takes a faster path: only lines containing the search text are looked at
+closely, the levels of all other lines are not computed.
+
+### File on the SSD
+
+Wall clock including process start, median of at least 3 runs, statistics only:
+
+| Input | OS | 1.0.x (mmap) | now | limit |
+| ----- | -- | ------------ | --- | ----- |
+| 1.47 GB log | Windows 11 | 1.40 s (\*) | 0.86 s | SSD, about 1.85 GB/s |
+| 1.47 GB log | Linux (WSL2) | 1.55 s | 0.99 s | SSD through the WSL disk |
+| 4,000 files of 100 KB | Windows 11 | 2.80 s | 2.67 s | cost of opening files |
+| 4,000 files of 100 KB | Linux (WSL2) | 0.43 s | 0.42 s | |
+
+(\*) 2 of 6 runs of the old version took about 11 s instead. With the full analysis the
+times stay the same: the analysis runs at 7 to 8 GB/s, far above what the SSD delivers.
+
+### Why the reading code changed (mmap to block reads)
+
+Version 1.0 memory-mapped the file. With the file in RAM that stopped at about 8 GB/s:
+every 4 KB page causes a page fault the first time it is touched (about 385,000 for this
+file), and those page faults are handled one after another by the memory manager, no
+matter how many threads there are. From the SSD it was worse: 12 threads touching pages
+all over the file turn one sequential read into many small random reads.
+
+Now each thread reads its part of the file with positional reads (`ReadFile` with an
+offset on Windows, `pread` on Linux) into its own 1 MB buffer and analyzes the buffer
+while it is still in the CPU cache. Same file, in RAM, statistics only: 17 to 19 GB/s on
+Windows, about 35 GB/s on Linux (mmap there: about 14 GB/s).
 
 ## How it works
 
 ### One pass for everything
 
-Statistics, level detection, keyword counts and the search all happen in the same pass
-over each 1 MB block while it is in the CPU cache, on all cores. Matching lines are stored
-only as (line number, byte offset); their text is read back from the file when it is
-shown, so `--errors` on a 10 GB log needs memory only for what is printed.
+Statistics, level detection, keyword counts, timestamps and the search all happen in
+one pass over each 1 MB block, on all cores. Selected lines are stored only as line
+number, byte offset and a few flags; their text is read from the file again when it is
+printed. `--errors` on a 10 GB log therefore needs memory only for what is printed.
+
+Large files (over 4 MB) are split into chunks whose boundaries are moved to the next
+`\n`, so every chunk holds whole lines and the results of the chunks can be added up
+(line numbers are adjusted when the chunks are merged). The counting kernels handle
+lines, `\r\n` pairs and UTF-8 sequences that cross a buffer boundary.
 
 ### Multi-literal search
 
-All needles at once -- the 20 level words, the 24 keywords, every `-e` / `-x` -- go
-through one AVX2 matcher in the style of Teddy (Hyperscan / ripgrep): it compares the first
-1-4 bytes of all needles against 32 positions per step using nibble lookup tables
-(`vpshufb`), case-folded, with exact tables for letters. Candidates are verified with a
-hash of the prefix and one masked 64-bit compare. 3.2 GB/s per core on the HDFS log,
-independent of the number of needles. The scalar fallback uses per-byte bit masks.
+All search strings at once (the 20 level words, 24 keywords, every `-e`, `-a`, `-x` and
+the literals taken from regexes) go through one AVX2 matcher of the "Teddy" type (as in
+Hyperscan and ripgrep): it compares the first 1 to 4 bytes of all strings against 32
+positions per step using nibble lookup tables (`vpshufb`), case-folded, with exact
+tables for letters. Candidates are confirmed with a hash of the prefix and one masked
+64-bit compare. That runs at about 3.2 GB/s per core on the HDFS log, mostly independent
+of the number of strings. Without AVX2 a scalar version with per-byte bit masks is used.
 
-### Block reads instead of mmap
+### Regex engine
 
-Earlier versions memory-mapped the file. Measured on a 1.5 GB log that is already in the
-OS cache (Ryzen 5 5600X, DDR4-3200 dual channel), that topped out at ~8 GB/s: every 4 KB
-page costs a page fault on first touch (~385,000 for that file), and those serialize on
-the memory manager's locks across threads.
+`src/inspect/regex.cpp` compiles a pattern to a Thompson NFA over UTF-8 bytes and runs
+it as a DFA that is built lazily, state by state, while lines are searched. There is no
+backtracking. Two shortcuts keep it fast: the literal prefilter described above, and,
+when every match starts with a fixed text (`blk_` in `blk_-?\d+`), the automaton is only
+started at the positions where that text occurs.
 
-Now each thread reads its part of the file with positional reads (`ReadFile` with an
-offset / `pread`) into its own 1 MB buffer and scans it while it's hot in cache. Same
-file, statistics only: ~17-19 GB/s on Windows, ~35 GB/s on Linux (mmap there: ~14 GB/s).
-Files that aren't cached are limited by the SSD -- and there the old mmap version was
-worse still: 12 threads faulting in pages all over the file turn one sequential read into
-many small random ones.
+### Counting characters with SIMD
 
-Large files (>4 MB) are split into chunks whose boundaries are snapped to the next `\n`,
-so every chunk holds only whole lines and the per-chunk results simply add up (line
-numbers are rebased when the chunks are merged). The kernels stream: a line, a `\r\n` or
-a UTF-8 sequence can straddle a buffer boundary.
-
-### SIMD character counting
-
-Instead of checking bytes one by one, we process 32 bytes at a time with AVX2:
+Instead of checking bytes one by one, 32 bytes are compared at once with AVX2:
 
 ```cpp
 __m256i v = _mm256_loadu_si256(data + i);
 __m256i cmp = _mm256_cmpeq_epi8(v, vnewline);
-// cmp is 0xFF for matches, 0x00 otherwise
+// cmp is 0xFF where the byte is '\n', 0x00 elsewhere
 acc_nl = _mm256_sub_epi8(acc_nl, cmp);
 ```
 
-After 255 iterations (8-bit overflow), horizontal sum with `_mm256_sad_epu8`.
+After at most 255 steps (before the 8-bit counters overflow) the counters are summed
+with `_mm256_sad_epu8`.
 
-### Runtime dispatch: any CPU
+### Any x86-64 CPU, and other architectures
 
 The SSE2 and AVX2 code is compiled into the same binary with
-`__attribute__((target(...)))`; no `-march` flag is used, so the binary itself runs on
-every x86-64 CPU. At startup `src/kernel/dispatch.hpp` checks CPUID for AVX2, BMI1 and
-POPCNT *and* that the OS saves the AVX registers (OSXSAVE/XGETBV), then picks AVX2, SSE2
-or the scalar code. On other architectures (ARM64 etc.) only the scalar code is compiled
-(`src/kernel/arch.hpp`); `-DFASTLOG_PORTABLE` forces that configuration on x86 so it is
-built and tested there too. `FASTLOG_KERNEL=scalar|sse2|avx2` forces a kernel for testing.
+`__attribute__((target(...)))`. No `-march` flag is used, so the binary runs on every
+x86-64 CPU. At startup `src/kernel/dispatch.hpp` checks with CPUID for AVX2, BMI1 and
+POPCNT and that the operating system saves the AVX registers (OSXSAVE/XGETBV), then
+picks the AVX2, SSE2 or scalar code. On other architectures (ARM64 and so on) only the
+scalar code is compiled (`src/kernel/arch.hpp`); `-DFASTLOG_PORTABLE` forces that
+configuration on x86 so it is built and tested there too. The environment variable
+`FASTLOG_KERNEL=scalar|sse2|avx2` forces a kernel, for tests.
 
-### UTF-8 / UTF-16
+### UTF-8, UTF-16 and 8-bit text
 
-Pure-ASCII blocks skip validation entirely (one `movemask` tells). Blocks with non-ASCII
-bytes are checked with the SIMD algorithm from Keiser & Lemire, "Validating UTF-8 In Less
-Than One Instruction Per Byte" (what simdjson uses); only blocks that fail go through an
-exact byte-by-byte validator. UTF-16 files (BOM or NUL pattern) get their own scanner and
-are transcoded line by line for the analysis; 8-bit files are shown as Windows-1252.
+Blocks that are pure ASCII skip validation (one `movemask` shows it). Blocks with other
+bytes are checked with the SIMD algorithm from Keiser and Lemire, "Validating UTF-8 In
+Less Than One Instruction Per Byte" (the one simdjson uses); only blocks that fail go
+through an exact byte-by-byte check. UTF-16 files (with BOM, or recognized by the
+pattern of zero bytes) have their own scanner and are converted line by line for the
+analysis. Lines that are not valid UTF-8 are shown as Windows-1252.
 
-### Threading
+### Threads
 
 One thread pool for the whole run. Large files are processed one after another, each
-split across all threads; small files are spread across the threads, biggest first.
-No nested thread creation.
+split across all threads; small files are spread across the threads, largest first.
 
-### Directory scanning
+### Folder scanning
 
-`std::filesystem` is slow. Multiple syscalls per file. On Windows we use
-`FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`; on Linux
-`openat`/`getdents` via `readdir` with `d_type`. Matters when you have 5000+ files.
+`std::filesystem` needs several system calls per file. On Windows FastLog uses
+`FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`, on Linux
+`readdir` with `d_type`. This matters for folders with thousands of files.
 
-## What gets measured
+### What the statistics mean
 
-| Metric          | How                                                     | Accuracy |
-| --------------- | ------------------------------------------------------- | -------- |
-| lines           | count `\n`, +1 if file doesn't end with `\n`            | exact    |
-| errors/warnings | level field or keywords, see above                       | heuristic, documented rules |
-| bytes           | file size from OS                                       | exact    |
-| empty_lines     | lines with length 0 after CRLF strip                    | exact    |
-| avg/max_line_length | in bytes, without line ending (UTF-16: characters) | exact    |
-| encoding        | BOM, UTF-16 without BOM (NUL pattern), strict UTF-8 validation; otherwise "8-bit" (e.g. Windows-1252) | exact for UTF-8/16; 8-bit code page not identified |
-| line_ending     | CRLF, LF, or `Mixed (n CRLF, m LF)`                     | exact    |
-| top_delimiters  | count `, ; : = \t \| space`                             | exact    |
-| ascii_ratio     | ASCII characters / all characters (not bytes)           | exact    |
+| Value | How it is determined | Accuracy |
+| ----- | -------------------- | -------- |
+| lines | number of `\n`, plus 1 if the file does not end with `\n` | exact |
+| errors / warnings | level field or keywords, see above | heuristic, rules documented above |
+| bytes | file size from the OS (`.gz`: size after decompression) | exact |
+| empty lines | lines of length 0 after removing `\r` | exact |
+| average / longest line | in bytes, without line ending (UTF-16: characters) | exact |
+| encoding | BOM, UTF-16 without BOM (zero-byte pattern), strict UTF-8 check; otherwise "8-bit" | exact for UTF-8/16; which 8-bit code page is not determined |
+| line endings | CRLF, LF, or `Mixed (n CRLF, m LF)` | exact |
+| frequent delimiters | counts of `, ; : = \t \| space` | exact |
+| ASCII share | ASCII characters / all characters (not bytes) | exact |
 
-## Performance
-
-Ryzen 5 5600X, 2x16 GB DDR4-3200, Kingston NV1 NVMe, Windows 11, 1.47 GB HDFS log in
-the OS cache, `--time` (analysis without process start):
-
-| Run                                          | Time    | Throughput |
-| -------------------------------------------- | ------- | ---------- |
-| statistics only (v1.0.x, before the analyzer) | 92 ms  | ~17 GB/s   |
-| default: statistics + levels + keywords      | ~190 ms | ~8.4 GB/s  |
-| `-c -e <block id>` (search)                  | ~205 ms | ~7.7 GB/s  |
-| `-s` (summary with grouping)                 | ~210 ms | ~7.5 GB/s  |
-
-Cold start -- program and input freshly copied without going through the cache (Windows)
-or page cache dropped (Linux), so nothing is in RAM yet. Median of 3+ runs, wall clock,
-statistics only:
-
-| Input                  | OS                 | before (mmap)  | now     | limit            |
-| ---------------------- | ------------------ | -------------- | ------- | ---------------- |
-| 1.47 GB log (HDFS)     | Windows 11         | 1.40 s (\*)    | 0.86 s  | SSD, ~1.85 GB/s  |
-| 1.47 GB log (HDFS)     | Linux (WSL2)       | 1.55 s         | 0.99 s  | SSD via WSL disk |
-| 4,000 files x 100 KB   | Windows 11         | 2.80 s         | 2.67 s  | file open cost   |
-| 4,000 files x 100 KB   | Linux (WSL2)       | 0.43 s         | 0.42 s  |                  |
-
-(\*) 2 of 6 cold runs of the mmap version took ~11 s instead. With the analysis the cold
-numbers stay at SSD speed: 8 GB/s of analysis is far above what the disk delivers.
-
-## Files
+## Source files
 
 ```text
 src/
-├── main.cpp           CLI: argument parsing
-├── cli/report.cpp     CLI output: lines with context, summary, JSON, colors
-├── analyzer.cpp       file reading, chunking, encoding detection, directory scanning
-├── analyzer.hpp       public API
-├── read_buffer.hpp    per-thread read buffers
-├── pool.hpp           thread pool
-├── stats.hpp          result structures
+├── main.cpp            command line: options, folder scanning, baseline
+├── analyzer.cpp/.hpp   file reading, chunks, encoding detection, folder listing
+├── read_buffer.hpp     per-thread read buffers
+├── pool.hpp            thread pool
+├── stats.hpp           result structures
+├── cli/
+│   ├── report.cpp      output: lines with context, -o, --merge, summary, JSON, colors
+│   ├── follow.cpp      --follow: polling, rotation, tail
+│   └── glob.hpp        --glob patterns
+├── io/
+│   ├── gzip.cpp        inflate (RFC 1951/1952), multi-member files, CRC check
+│   └── temp_files.cpp  temporary files for decompressed logs
 ├── inspect/
-│   ├── levels.hpp     level words, error/warning keywords
-│   ├── matcher.cpp    AVX2 multi-literal matcher (Teddy-style) + scalar fallback
-│   ├── inspector.cpp  per-line analysis: levels, keywords, search, grouping, histogram
-│   └── line_reader.cpp  reads matched lines back (UTF-8 / 8-bit / UTF-16)
+│   ├── levels.hpp      level words, error and warning keywords
+│   ├── matcher.cpp     AVX2 multi-literal matcher (Teddy type) and scalar fallback
+│   ├── inspector.cpp   per-line analysis: levels, keywords, search, multi-line entries,
+│   │                   groups, timeline
+│   ├── regex.cpp       regex parser, NFA, lazy DFA
+│   ├── timestamp.cpp   timestamp formats, --since/--until values
+│   ├── fields.cpp      --where conditions
+│   ├── textscan.cpp    small text helpers shared by the above
+│   └── line_reader.cpp reads selected lines back (UTF-8 / 8-bit / UTF-16)
 ├── gui/
-│   ├── canvas.cpp     software renderer, PNG/ICO encoder
-│   ├── font_data.inc  glyph atlases (generated by tools/fontgen.cpp)
-│   ├── ui.cpp         immediate-mode widgets, icons
-│   ├── app.cpp        the FastLog window
-│   └── main_gui.cpp   entry point, event loop
+│   ├── canvas.cpp      software renderer, PNG and ICO encoder
+│   ├── font_data.inc   glyph atlases (generated by tools/fontgen.cpp)
+│   ├── ui.cpp          widgets and icons
+│   ├── app.cpp         the FastLog window
+│   └── main_gui.cpp    entry point, event loop
 ├── platform/
-│   ├── platform.hpp   OS interface: file reads, directory listing, console, update check
-│   ├── windows/       ReadFile, FindFirstFileExW, WinINet, Win32 window
-│   └── linux/         pread, readdir, curl, X11 window (wire protocol, no libX11)
+│   ├── platform.hpp    OS interface: file reads, folder listing, console, update check
+│   ├── windows/        ReadFile, FindFirstFileExW, WinINet, Win32 window
+│   └── linux/          pread, readdir, curl, X11 window (protocol, no libX11)
 └── kernel/
-    ├── avx2.hpp       AVX2 kernel + SIMD UTF-8 validation
-    ├── sse2.hpp       SSE2 fallback
-    ├── scalar.hpp     reference implementation (test oracle)
-    ├── utf16.hpp      UTF-16 LE/BE scanner
-    ├── types.hpp      shared state, UTF-8 validator
-    ├── chunking.hpp   newline-snapped chunk boundaries
-    ├── arch.hpp       x86 / other architectures
-    └── dispatch.hpp   CPU detection, kernel selection
-assets/                icon, Windows resources, Linux .desktop file
-tools/fontgen.cpp      makes src/gui/font_data.inc from the DejaVu fonts
-tests/                 kernel, matcher and analysis tests, CLI tests (ctest)
+    ├── avx2.hpp        AVX2 kernel and SIMD UTF-8 validation
+    ├── sse2.hpp        SSE2 version
+    ├── scalar.hpp      reference version (also used as test oracle)
+    ├── utf16.hpp       UTF-16 LE/BE scanner
+    ├── types.hpp       shared state, UTF-8 validator
+    ├── chunking.hpp    chunk boundaries at line ends
+    ├── arch.hpp        x86 or other architectures
+    └── dispatch.hpp    CPU detection, kernel selection
+assets/                 icon, Windows resources, Linux .desktop file
+installer/              NSIS script for the Windows installer
+tools/fontgen.cpp       makes src/gui/font_data.inc from the DejaVu fonts
+tests/                  kernel, matcher, analysis, regex, timestamp, gzip and CLI tests
 ```
+
+The tests (`ctest --test-dir build`) compare the SIMD kernels with the scalar version on
+random and hand-written input, the regex engine with `std::regex` on the same patterns,
+the gzip reader with files made by gzip at different settings, and run the `fastlog`
+binary itself with the options above.
 
 ## Requirements
 
-- Any x86-64 CPU (SSE2 is the baseline; AVX2 is used when present). Other architectures:
-  the code builds without the x86 SIMD paths (tested via `-DFASTLOG_PORTABLE`).
-- Windows 10/11 (Windows 7/8.1 need the Universal C Runtime update, KB2999226)
-- Linux: any distribution (static binaries); the window needs X11 or XWayland
-- Building: C++17, CMake 3.16+
+- Any x86-64 CPU (SSE2 is the baseline, AVX2 is used when present). Other architectures:
+  the code builds without the x86 SIMD code (tested with `-DFASTLOG_PORTABLE`).
+- Windows 10 or 11. Windows 7 and 8.1 need the Universal C Runtime update (KB2999226).
+- Linux: any distribution (static binaries). The window needs X11 or XWayland.
+- Building: C++17, CMake 3.16 or newer.
 
 ## License
 
-MIT. The window embeds glyphs of the DejaVu fonts (Bitstream Vera license, see
+MIT. The window contains glyphs of the DejaVu fonts (Bitstream Vera license, see
 `third_party/dejavu/LICENSE`).
 
 ---
 
-Built this because I got tired of waiting for slow log parsers. Turns out when you stop abstracting everything and just let the CPU do what it's good at, things get fast. Who knew.
+I wrote FastLog because the log tools I used were too slow for large files.
 
-— AGDNoob
+AGDNoob

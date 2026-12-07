@@ -1,27 +1,18 @@
 cmake_minimum_required(VERSION 3.16)
-project(fastlog VERSION 1.0.0 LANGUAGES CXX)
+project(fastlog VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# A plain `cmake -B build` with no -DCMAKE_BUILD_TYPE picks no
-# build type at all on single-config generators (Makefiles, Ninja), which
-# means NONE of the flags below apply -- a tool whose entire pitch is
-# speed would silently build completely unoptimized. Default to Release
-# unless the user (or a multi-config generator, which ignores this
-# variable) says otherwise.
+# Without -DCMAKE_BUILD_TYPE, Ninja and Makefiles build without any
+# optimization. Default to Release.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
     set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "RelWithDebInfo" "MinSizeRel")
 endif()
 
-# These flags are GCC/Clang syntax; setting them unconditionally
-# would hand MSVC (or any future compiler) a command line it can't parse.
-# There is no MSVC build today (the SIMD code uses
-# __attribute__((target(...))), __builtin_ctz, __builtin_popcount, all
-# GCC/Clang-only), but gating on
-# compiler ID costs nothing now and avoids a landmine if that changes.
+# GCC/Clang flags (the SIMD code needs GCC or Clang anyway).
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Volle Optimierung aber ohne march=native damit es überall läuft
     set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -flto -fomit-frame-pointer -funroll-loops")
@@ -35,26 +26,15 @@ if(ipo_supported)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
 
-# Nothing in this build previously linked pthread explicitly.
-# GCC/glibc >= 2.34 folds libpthread into libc, which is why this didn't
-# crash during development, but any older glibc (still common: Ubuntu
-# 20.04, Debian 10/11, RHEL/CentOS 7-8) fails every std::thread call with
-# "Enable multithreading to use std::thread" at runtime. find_package
-# handles both -pthread (compile) and -lpthread (link) correctly across
-# toolchains, unlike hand-adding "-pthread" to flags.
-# MinGW links libstdc++/libgcc/winpthread dynamically by default, but the
-# NSIS installer ships fastlog.exe alone -- on a machine without MinGW on
-# PATH it doesn't start at all, and with a *different* libstdc++-6.dll
-# earlier on PATH (e.g. Git for Windows') it dies with 0xC0000139 (entry
-# point not found). Link the runtime statically so the .exe is standalone.
+# MinGW: link libstdc++, libgcc and winpthread statically. Otherwise the
+# .exe needs MinGW's DLLs, and picks up wrong ones from PATH (Git for
+# Windows ships a different libstdc++-6.dll: crash with 0xC0000139).
 if(MINGW)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
 endif()
 
-# Linux release builds: one binary for every distribution. Both front ends
-# need nothing beyond the kernel and (GUI) an X server, so everything --
-# libc included -- can be linked in; such a binary runs on any x86-64 (or,
-# built there, ARM64) Linux regardless of its glibc version.
+# Linux release builds: fully static, so one binary runs on every
+# distribution regardless of its glibc version.
 option(FASTLOG_STATIC "Link the executables fully statically" OFF)
 if(FASTLOG_STATIC AND NOT MINGW)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
@@ -79,6 +59,12 @@ add_library(fastlog_core STATIC
     src/inspect/matcher.cpp
     src/inspect/inspector.cpp
     src/inspect/line_reader.cpp
+    src/inspect/regex.cpp
+    src/inspect/timestamp.cpp
+    src/inspect/fields.cpp
+    src/inspect/textscan.cpp
+    src/io/gzip.cpp
+    src/io/temp_files.cpp
     ${FASTLOG_PLATFORM_DIR}/file_io.cpp
     ${FASTLOG_PLATFORM_DIR}/dir_scan.cpp
     ${FASTLOG_PLATFORM_DIR}/system.cpp
@@ -91,7 +77,7 @@ if(WIN32)
 endif()
 
 # Command line version.
-add_executable(fastlog src/main.cpp src/cli/report.cpp)
+add_executable(fastlog src/main.cpp src/cli/report.cpp src/cli/follow.cpp)
 target_link_libraries(fastlog PRIVATE fastlog_core)
 
 # Graphical version: own software renderer + the OS's window, nothing else
@@ -124,9 +110,8 @@ if(UNIX AND NOT APPLE)
 endif()
 
 # ============================================================================
-# Tests -- a single self-contained executable, no test
-# framework dependency (see tests/test_fastlog.cpp for rationale), plus a
-# handful of CTest-driven CLI smoke/golden checks against the real binary.
+# Tests: test programs without a framework, plus CLI checks that run the
+# real fastlog binary.
 # ============================================================================
 enable_testing()
 
@@ -138,13 +123,17 @@ add_executable(fastlog_inspect_tests tests/test_inspect.cpp)
 target_link_libraries(fastlog_inspect_tests PRIVATE fastlog_core)
 add_test(NAME inspect_tests COMMAND fastlog_inspect_tests)
 
-# CLI-level smoke tests against the real executable. Kept deliberately
-# small and limited to behavior that is stable over time.
+# Regex, timestamps, fields, globs, gzip, multi-line entries, fast search path
+add_executable(fastlog_feature_tests tests/test_features.cpp)
+target_link_libraries(fastlog_feature_tests PRIVATE fastlog_core)
+add_test(NAME feature_tests COMMAND fastlog_feature_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+
+# CLI checks against the real executable.
 add_test(NAME cli_no_args_fails COMMAND fastlog)
 set_tests_properties(cli_no_args_fails PROPERTIES WILL_FAIL TRUE)
 
 add_test(NAME cli_version COMMAND fastlog --version)
-set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "FastLog v")
+set_tests_properties(cli_version PROPERTIES PASS_REGULAR_EXPRESSION "FastLog [0-9]+[.][0-9]+")
 
 add_test(NAME cli_help COMMAND fastlog --help)
 set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage:")
@@ -152,24 +141,14 @@ set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "Usage:")
 add_test(NAME cli_missing_path_fails COMMAND fastlog /no/such/path/should/exist)
 set_tests_properties(cli_missing_path_fails PROPERTIES WILL_FAIL TRUE)
 
-# Permanent regression: a file with known non-ASCII bytes must be
-# reported as UTF-8 with ascii_ratio < 100%, not silently misdetected as
-# pure ASCII (see tests/fixtures/non_ascii.txt).
-# Uses a small dedicated fixture rather than relying on incidental
-# non-ASCII bytes in a source file's comments, which could change for
-# unrelated reasons.
+# A file with non-ASCII bytes is UTF-8 with ascii_ratio < 100%.
 add_test(NAME cli_b1_non_ascii_encoding
          COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/non_ascii.txt")
 set_tests_properties(cli_b1_non_ascii_encoding PROPERTIES
     PASS_REGULAR_EXPRESSION "encoding=UTF-8")
 
-# End-to-end kernel regression test: runs the REAL fastlog
-# executable -- not kernel functions called in-process -- against a
-# multi-megabyte fixture under every kernel. See tests/cli_regression.cpp
-# for why this exists: it is the only test in this suite that would have
-# caught (and does catch, per its own commit history) a real crash that
-# the in-process differential tests missed because the compiler inlined
-# the bug away in that context.
+# Runs the fastlog binary under every kernel on a multi-megabyte input
+# (catches bugs that only show up in the optimized, linked program).
 add_executable(cli_regression_test tests/cli_regression.cpp)
 add_test(NAME cli_kernel_regression COMMAND cli_regression_test $<TARGET_FILE:fastlog>)
 
@@ -217,12 +196,12 @@ set_tests_properties(cli_relative_names PROPERTIES PASS_REGULAR_EXPRESSION "file
 # ---- Log analysis (levels, keywords, search) ----
 set(APP_LOG "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/app.log")
 add_test(NAME cli_default_counts_errors COMMAND fastlog ${APP_LOG})
-set_tests_properties(cli_default_counts_errors PROPERTIES PASS_REGULAR_EXPRESSION "errors=5[\r\n]+warnings=1")
+set_tests_properties(cli_default_counts_errors PROPERTIES PASS_REGULAR_EXPRESSION "errors=3[\r\n]+warnings=1")
 
-# --errors: ERROR/FATAL lines plus keyword-only lines (Traceback, RuntimeError), with line numbers
+# --errors: ERROR/FATAL entries; the Traceback below the FATAL line belongs to it
 add_test(NAME cli_errors_lines COMMAND fastlog --errors ${APP_LOG})
 set_tests_properties(cli_errors_lines PROPERTIES
-    PASS_REGULAR_EXPRESSION "^4:[^\r\n]*ERROR failed[^\r\n]*[\r\n]+6:[^\r\n]*[\r\n]+7:[^\r\n]*FATAL[^\r\n]*[\r\n]+8:Traceback[^\r\n]*[\r\n]+10:RuntimeError"
+    PASS_REGULAR_EXPRESSION "^4:[^\r\n]*ERROR failed[^\r\n]*[\r\n]+6:[^\r\n]*[\r\n]+7:[^\r\n]*FATAL[^\r\n]*[\r\n]+8:Traceback[^\r\n]*[\r\n]+9:  File[^\r\n]*[\r\n]+10:RuntimeError"
     FAIL_REGULAR_EXPRESSION "INFO|DEBUG|WARN")
 
 add_test(NAME cli_search_count COMMAND fastlog -c -e disk ${APP_LOG})
@@ -244,7 +223,7 @@ set_tests_properties(cli_summary PROPERTIES
 
 add_test(NAME cli_json COMMAND fastlog --json -W ${APP_LOG})
 set_tests_properties(cli_json PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"errors\":5,\"warnings\":1.*\"matching_lines\":6.*\"line\":3,\"level\":\"warn\"")
+    PASS_REGULAR_EXPRESSION "\"matching_lines\":7.*\"line\":3,\"level\":\"warn\"")
 
 add_test(NAME cli_bundled_flags COMMAND fastlog -ic -e DISK ${APP_LOG})
 set_tests_properties(cli_bundled_flags PROPERTIES PASS_REGULAR_EXPRESSION "^1[\r\n]")
@@ -252,7 +231,39 @@ set_tests_properties(cli_bundled_flags PROPERTIES PASS_REGULAR_EXPRESSION "^1[\r
 add_test(NAME cli_exclude_needs_selection COMMAND fastlog -x foo ${APP_LOG})
 set_tests_properties(cli_exclude_needs_selection PROPERTIES WILL_FAIL TRUE)
 
-# GUI: renders the analysis view of app.log offscreen (no display needed) --
+# ---- Search features
+add_test(NAME cli_regex COMMAND fastlog -c -r "db\\.[a-z]+: permission" ${APP_LOG})
+set_tests_properties(cli_regex PROPERTIES PASS_REGULAR_EXPRESSION "^2[\r\n]")
+
+add_test(NAME cli_regex_invalid_fails COMMAND fastlog -r "(unclosed" ${APP_LOG})
+set_tests_properties(cli_regex_invalid_fails PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli_only_matching COMMAND fastlog -o -r "/var/[a-z/]+[.]sqlite" ${APP_LOG})
+set_tests_properties(cli_only_matching PROPERTIES PASS_REGULAR_EXPRESSION "^4:/var/data/db.sqlite[\r\n]+6:/var/data/db.sqlite[\r\n]+$")
+
+add_test(NAME cli_and COMMAND fastlog -e failed -a 10:00:09 ${APP_LOG})
+set_tests_properties(cli_and PROPERTIES PASS_REGULAR_EXPRESSION "^6:[^\r\n]*[\r\n]+$")
+
+add_test(NAME cli_since_until COMMAND fastlog -c --since "2024-05-01 10:00:04" --until "2024-05-01 10:00:09" ${APP_LOG})
+set_tests_properties(cli_since_until PROPERTIES PASS_REGULAR_EXPRESSION "^2[\r\n]")
+
+add_test(NAME cli_where COMMAND fastlog -c --where "status>=500" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gz/sample.txt")
+set_tests_properties(cli_where PROPERTIES PASS_REGULAR_EXPRESSION "^[1-9][0-9]*[\r\n]")
+
+add_test(NAME cli_gzip COMMAND fastlog -c -e timeout "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gz/sample_dynamic.gz")
+add_test(NAME cli_gzip_plain COMMAND fastlog -c -e timeout "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gz/sample.txt")
+# (both must print the same count; checked by feature_tests in-process, here only that .gz works)
+
+add_test(NAME cli_glob COMMAND fastlog -l -e timeout --glob "*_multi.gz" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gz")
+set_tests_properties(cli_glob PROPERTIES PASS_REGULAR_EXPRESSION "^sample_multi[.]gz[\r\n]+$")
+
+add_test(NAME cli_follow_rejects_count COMMAND fastlog -f -c ${APP_LOG})
+set_tests_properties(cli_follow_rejects_count PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli_merge COMMAND fastlog -E --merge ${APP_LOG} "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gz/sample_stored.gz")
+set_tests_properties(cli_merge PROPERTIES PASS_REGULAR_EXPRESSION "app[.]log:4:")
+
+# GUI: renders the analysis view of app.log offscreen (no display needed):
 # exercises the renderer, fonts, layout and the background analysis.
 add_test(NAME gui_offscreen_render
          COMMAND fastlog-gui --screenshot ${CMAKE_CURRENT_BINARY_DIR}/gui_smoke.png --size 1000x700 --select 3 ${APP_LOG})
