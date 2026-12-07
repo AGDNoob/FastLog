@@ -114,13 +114,23 @@ inline Kernel active_kernel() noexcept {
 
 // Single entry point used by the rest of the codebase. Dispatches once
 // per call to whichever kernel active_kernel() resolved to; the cost of
-// that dispatch is negligible next to the O(len) work inside.
-inline ScanResult scan_range(const char* data, size_t len) noexcept {
+// that dispatch is negligible next to the O(len) work inside (callers
+// feed it blocks of ~1 MiB). Streaming semantics: see ScanState.
+inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noexcept {
     switch (active_kernel()) {
-        case Kernel::AVX2: return avx2::scan_range(data, len);
-        case Kernel::SSE2: return sse2::scan_range(data, len);
-        default: return scalar::scan_range(data, len);
+        case Kernel::AVX2: avx2::scan(data, len, r, st); break;
+        case Kernel::SSE2: sse2::scan(data, len, r, st); break;
+        default: scalar::scan(data, len, r, st); break;
     }
+}
+
+// Convenience: scans one complete, self-contained buffer.
+inline ScanResult scan_all(const char* data, size_t len) noexcept {
+    ScanResult r;
+    ScanState st;
+    scan(data, len, r, st);
+    finish(r, st);
+    return r;
 }
 
 } // namespace fastlog::kernel

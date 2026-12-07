@@ -101,6 +101,23 @@ inline std::vector<CorpusCase> build_corpus() {
         cases.push_back({"huge_line_embedded", s});
     }
 
+    // Every byte a delimiter, for well over 255 SIMD iterations: the SIMD
+    // kernels count in uint8 vector lanes and must flush them before they
+    // wrap. Ordinary text never puts the same delimiter in the same lane
+    // often enough to expose a missing or late flush; this does.
+    {
+        std::string s = repeat(" ", 100000) + "\n" + repeat(",;", 50000) + "\n" + repeat("\t|=:", 30000);
+        cases.push_back({"dense_delimiters", s});
+    }
+
+    // Non-ASCII-heavy UTF-8 (every character multi-byte), plus one broken
+    // sequence in the middle, long enough for many SIMD blocks.
+    {
+        std::string s = repeat("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xC3\xA4\xC3\xB6\xC3\xBC \xF0\x9F\x98\x80\n", 3000);
+        s.insert(s.size() / 2, "\xE6\x97"); // truncated 3-byte sequence
+        cases.push_back({"utf8_heavy_with_error", s});
+    }
+
     return cases;
 }
 

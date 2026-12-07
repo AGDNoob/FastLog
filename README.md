@@ -1,6 +1,6 @@
 # FastLog
 
-Text file analyzer. Counts lines, bytes, delimiters, detects encoding. Runs at ~1.4 GB/s on NVMe.
+Text file analyzer. Counts lines, bytes, delimiters, validates encoding. ~17 GB/s on files already in RAM (Ryzen 5 5600X), SSD speed otherwise.
 
 ```text
 $ fastlog server.log
@@ -26,48 +26,62 @@ ascii_ratio=100.00%
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
+ctest --test-dir build
 ```
+
+On Windows (MinGW) the runtime is linked statically, so `fastlog.exe` has no DLL
+dependencies.
 
 Requires C++17 and CMake 3.16+.
 
 ## Usage
 
 ```text
-fastlog <file>              # Analyze single file
-fastlog <directory>         # Analyze all text files recursively
-fastlog <directory> --flat  # Analyze directory without subdirectories
-fastlog -h                  # Show help
-fastlog -v                  # Show version
-fastlog --update            # Check for updates
+fastlog [options] <path>...
+
+fastlog server.log                  # one file
+fastlog logs/                       # all text files, recursively
+fastlog logs/ --flat                # without subdirectories
+fastlog a.log b.log logs/           # several paths, reported together
+fastlog logs/ --time                # + elapsed time / throughput on stderr
 ```
 
 ### Options
 
 | Option | Description |
 | ------ | ----------- |
+| `--flat` | Disable recursive directory scanning |
+| `-j N`, `--threads N` | Worker threads (default: all logical cores, max 256) |
+| `--time` | Print elapsed time and throughput to stderr |
+| `--` | Treat all following arguments as paths |
 | `-h`, `--help` | Show usage information |
 | `-v`, `--version` | Show version number |
 | `--update` | Check GitHub for new releases |
-| `--flat` | Disable recursive directory scanning |
+
+Flags can go anywhere. Unknown flags are an error (exit code 2). Exit code 1 if a path
+doesn't exist or a file can't be read (the other files are still reported).
+
+In directory mode, files are named by their path relative to the directory, so
+`a/app.log` and `b/app.log` stay distinguishable.
 
 ## How it works
 
-### Memory-mapped I/O
+### Block reads instead of mmap
 
-No `fread()`, no `std::ifstream`. The file gets mapped directly into address space:
+Earlier versions memory-mapped the file. Measured on a 1.5 GB log that is already in the
+OS cache (Ryzen 5 5600X, DDR4-3200 dual channel), that topped out at ~8 GB/s: every 4 KB
+page costs a page fault on first touch (~385,000 for that file), and those serialize on
+the memory manager's locks across threads.
 
-```cpp
-// Windows
-CreateFileW(..., FILE_FLAG_SEQUENTIAL_SCAN, ...);
-CreateFileMappingW(...);
-MapViewOfFile(...);
+Now each thread reads its part of the file with positional reads (`ReadFile` with an
+offset / `pread`) into its own 1 MB buffer and scans it while it's hot in cache. Same
+file: ~17-19 GB/s. The kernel itself runs at ~19.5 GB/s per core, so the remaining
+limit is the OS copying out of its file cache. Files that aren't cached are limited by
+the SSD.
 
-// Linux
-mmap(..., MAP_PRIVATE, ...);
-madvise(..., MADV_SEQUENTIAL | MADV_WILLNEED);
-```
-
-OS handles prefetching, no copy operations needed.
+Large files (>4 MB) are split into chunks whose boundaries are snapped to the next `\n`,
+so every chunk holds only whole lines and the per-chunk results simply add up. The
+kernel streams: a line, a `\r\n` or a UTF-8 sequence can straddle a buffer boundary.
 
 ### SIMD character counting
 
@@ -111,33 +125,23 @@ inline bool cpu_has_avx2() noexcept {
 ```
 
 Functions use `__attribute__((target("avx2")))` / `target("sse2")` so GCC compiles both versions into one binary.
+(Simplified above: the real check in `src/kernel/dispatch.hpp` also verifies that the OS
+has enabled AVX register state via OSXSAVE/XGETBV, and resolves the kernel once at startup.
+`FASTLOG_KERNEL=scalar|sse2|avx2` forces a kernel for testing.)
+
+### UTF-8 validation
+
+Pure-ASCII blocks skip it entirely (one `movemask` tells). Blocks with non-ASCII bytes
+are checked with the SIMD algorithm from Keiser & Lemire, "Validating UTF-8 In Less Than
+One Instruction Per Byte" (what simdjson uses); only blocks that fail go through an exact
+byte-by-byte validator, so invalid sequences are counted precisely. UTF-8-heavy text
+(umlauts, CJK) runs at ~7 GB/s per core.
 
 ### Threading
 
-For files >4 MB:
-
-1. SIMD counts all characters (single-threaded, I/O bound anyway)
-2. Find all newline positions
-3. Calculate line lengths in parallel
-
-```cpp
-std::atomic<size_t> next_chunk{0};
-
-auto worker = [&]() {
-    while (true) {
-        size_t idx = next_chunk.fetch_add(1, std::memory_order_relaxed);
-        if (idx >= num_chunks) break;
-        // process chunk
-    }
-};
-
-for (int i = 1; i < num_threads; i++)
-    threads.emplace_back(worker);
-worker();  // main thread works too
-for (auto& t : threads) t.join();
-```
-
-Work stealing via atomics. No fixed chunk assignment, threads grab work until done.
+One thread pool for the whole run. Large files are processed one after another, each
+split across all threads; small files are spread across the threads, biggest first.
+No nested thread creation.
 
 ### Directory scanning
 
@@ -158,38 +162,49 @@ Matters when you have 5000+ files.
 
 ## What gets measured
 
-| Metric          | How                                          | Accuracy                    |
-| --------------- | -------------------------------------------- | --------------------------- |
-| lines           | count `\n`, +1 if file doesn't end with `\n` | exact                       |
-| bytes           | file size from OS                            | exact                       |
-| empty_lines     | lines with length 0 after CRLF strip         | exact                       |
-| avg_line_length | sum / count                                  | exact                       |
-| max_line_length | max over all lines                           | exact                       |
-| encoding        | BOM detection, else ASCII/UTF-8 guess        | ~95%, can't detect Latin-1  |
-| line_ending     | CRLF if `\r` before `\n`, else LF            | exact                       |
-| top_delimiters  | count `, ; : = \t \| space`                  | exact counts                |
-| ascii_ratio     | ascii_chars / total * 100                    | exact                       |
+| Metric          | How                                                     | Accuracy |
+| --------------- | ------------------------------------------------------- | -------- |
+| lines           | count `\n`, +1 if file doesn't end with `\n`            | exact    |
+| bytes           | file size from OS                                       | exact    |
+| empty_lines     | lines with length 0 after CRLF strip                    | exact    |
+| avg/max_line_length | in bytes, without line ending (UTF-16: characters) | exact    |
+| encoding        | BOM, UTF-16 without BOM (NUL pattern), strict UTF-8 validation; otherwise "8-bit" (e.g. Windows-1252) | exact for UTF-8/16; 8-bit code page not identified |
+| line_ending     | CRLF, LF, or `Mixed (n CRLF, m LF)`                     | exact    |
+| top_delimiters  | count `, ; : = \t \| space`                             | exact    |
+| ascii_ratio     | ASCII characters / all characters (not bytes)           | exact    |
 
 ## Performance
 
-Tested on Kingston NV1 500GB (1812 MB/s sequential read):
+Ryzen 5 5600X, 2x16 GB DDR4-3200, Kingston NV1 NVMe, Windows 11, file in OS cache:
 
-| File   | Time   | Throughput |
-| ------ | ------ | ---------- |
-| 90 MB  | 78 ms  | 1.15 GB/s  |
-| 448 MB | 320 ms | 1.40 GB/s  |
+| Input                       | v1.0 (mmap) | now     |
+| --------------------------- | ----------- | ------- |
+| 1.47 GB log (HDFS)          | 653 ms      | 134 ms  |
+| 1 GB UTF-8 text (umlauts, CJK) | 484 ms   | 124 ms  |
+| 4,000 files x 100 KB        | 264 ms      | 120 ms  |
 
-That's 77% of raw SSD speed. Rest is NTFS overhead, page faults, actual processing.
+(Wall clock including ~45 ms process start. `--time` reports the analysis itself:
+~92 ms for the 1.47 GB log, i.e. ~17 GB/s.)
 
 ## Files
 
 ```text
 src/
-├── main.cpp       CLI, argument parsing, output formatting
-├── analyzer.cpp   memory mapping, threading, directory scanning
-├── analyzer.hpp   public API
-├── stats.hpp      data structures (ChunkStats, FileStats, etc.)
-└── simd.hpp       AVX2/SSE2 character counting
+├── main.cpp           CLI, argument parsing, output formatting
+├── analyzer.cpp       file reading, chunking, encoding detection, directory scanning
+├── analyzer.hpp       public API
+├── io.hpp             positional file reads, per-thread buffers
+├── pool.hpp           thread pool
+├── stats.hpp          result structures
+└── kernel/
+    ├── avx2.hpp       AVX2 kernel + SIMD UTF-8 validation
+    ├── sse2.hpp       SSE2 fallback
+    ├── scalar.hpp     reference implementation (test oracle)
+    ├── utf16.hpp      UTF-16 LE/BE scanner
+    ├── types.hpp      shared state, UTF-8 validator
+    ├── chunking.hpp   newline-snapped chunk boundaries
+    └── dispatch.hpp   CPU detection, kernel selection
+tests/                 kernel/pool tests, CLI tests (ctest)
 ```
 
 ## Requirements

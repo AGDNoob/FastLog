@@ -13,7 +13,11 @@ struct alignas(64) ChunkStats {
     uint64_t line_length_sum = 0;
     uint64_t max_line_length = 0;
     uint64_t ascii_chars = 0;
+    // Non-ASCII CHARACTERS (code points), not bytes: for UTF-8 the
+    // analyzer subtracts continuation bytes, so "café" counts 1, not 2.
+    // For 8-bit (non-UTF-8) files every byte >= 0x80 is one character.
     uint64_t non_ascii_chars = 0;
+    uint64_t invalid_sequences = 0; // malformed UTF-8 / unpaired UTF-16 surrogates
     uint64_t crlf_count = 0;
     uint64_t lf_count = 0;
     std::array<uint64_t, 7> delimiters = {0}; // die üblichen verdächtigen: , ; : = \t | space
@@ -26,6 +30,7 @@ struct alignas(64) ChunkStats {
             max_line_length = other.max_line_length;
         ascii_chars += other.ascii_chars;
         non_ascii_chars += other.non_ascii_chars;
+        invalid_sequences += other.invalid_sequences;
         crlf_count += other.crlf_count;
         lf_count += other.lf_count;
         for (int i = 0; i < 7; i++) delimiters[i] += other.delimiters[i];
@@ -40,13 +45,15 @@ struct FileStats {
     // file with exit code 0. `status` lets callers (main.cpp) tell "this
     // file is genuinely empty" apart from "this file could not be read
     // at all" and report/exit accordingly.
-    enum class Status : uint8_t { Ok, OpenFailed };
+    enum class Status : uint8_t { Ok, OpenFailed, ReadFailed };
 
-    std::string filename;
+    enum class Encoding : uint8_t { ASCII, UTF8, UTF16LE, UTF16BE, EightBit };
+
+    std::string filename; // display name, UTF-8
     uint64_t total_bytes = 0;
     ChunkStats stats;
     bool has_bom = false;
-    uint8_t encoding_type = 0;
+    Encoding encoding = Encoding::ASCII;
     Status status = Status::Ok;
     std::string error_message; // populated iff status != Ok
 
@@ -68,21 +75,29 @@ struct FileStats {
         return (static_cast<double>(stats.ascii_chars) / total) * 100.0;
     }
     
-    const char* line_ending_str() const noexcept {
-        if (stats.crlf_count >= stats.lf_count) 
-            return stats.crlf_count == 0 ? "N/A" : "CRLF";
-        return "LF";
+    // Mixed endings used to be reported as whichever was more frequent,
+    // hiding e.g. a CRLF file with a few stray LF lines appended by
+    // another tool. Now they're reported as what they are.
+    std::string line_ending_str() const {
+        if (stats.crlf_count == 0 && stats.lf_count == 0) return "N/A";
+        if (stats.lf_count == 0) return "CRLF";
+        if (stats.crlf_count == 0) return "LF";
+        return "Mixed (" + std::to_string(stats.crlf_count) + " CRLF, " + std::to_string(stats.lf_count) + " LF)";
     }
-    
-    const char* encoding_str() const noexcept {
-        switch (encoding_type) {
-            case 0: return "ASCII";
-            case 1: return "UTF-8";
-            case 2: return "UTF-8 (BOM)";
-            case 3: return "UTF-16 LE";
-            case 4: return "UTF-16 BE";
-            default: return "Unknown";
+
+    std::string encoding_str() const {
+        switch (encoding) {
+            case Encoding::ASCII: return has_bom ? "UTF-8 (BOM)" : "ASCII";
+            case Encoding::UTF8: return has_bom ? "UTF-8 (BOM)" : "UTF-8";
+            case Encoding::UTF16LE: return has_bom ? "UTF-16 LE" : "UTF-16 LE (no BOM)";
+            case Encoding::UTF16BE: return has_bom ? "UTF-16 BE" : "UTF-16 BE (no BOM)";
+            case Encoding::EightBit:
+                // Not valid UTF-8: some 8-bit code page. Can't be told apart
+                // reliably without a dictionary; CP1252/Latin-1 is by far the
+                // most common source of such logs.
+                return has_bom ? "UTF-8 (BOM, with invalid bytes)" : "8-bit (not UTF-8; e.g. Windows-1252/Latin-1)";
         }
+        return "Unknown";
     }
 };
 

@@ -1,13 +1,20 @@
 #include "analyzer.hpp"
+#include "pool.hpp"
 #include <iostream>
 #include <iomanip>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
 
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
     #include <wininet.h>
+    #include <shellapi.h>
 #endif
 
 using namespace fastlog;
@@ -70,6 +77,13 @@ void print_stats(const FileStats& s) {
               << "max_line_length=" << format_number(s.stats.max_line_length) << "\n"
               << "encoding=" << s.encoding_str() << "\n"
               << "line_ending=" << s.line_ending_str() << "\n";
+    // Malformed sequences inside a file that otherwise claims Unicode
+    // (UTF-8 BOM, UTF-16) are worth flagging; for plain 8-bit files the
+    // encoding line already says "not UTF-8".
+    if (s.stats.invalid_sequences > 0 && (s.has_bom || s.encoding == FileStats::Encoding::UTF16LE ||
+                                          s.encoding == FileStats::Encoding::UTF16BE)) {
+        std::cout << "invalid_sequences=" << format_number(s.stats.invalid_sequences) << "\n";
+    }
     print_top_delimiters(s.stats.delimiters);
     std::cout << "ascii_ratio=" << std::fixed << std::setprecision(2) << s.ascii_ratio() << "%\n";
 }
@@ -161,76 +175,213 @@ void check_update() {
 }
 #endif
 
+namespace {
+
+void print_usage(std::ostream& os) {
+    os << "FastLog v" << VERSION << " - Ultra High-Performance Text Analyzer\n\n"
+       << "Usage:\n"
+       << "  fastlog [options] <path>...    Analyze files and/or directories\n\n"
+       << "  Directories are scanned recursively for text files; several paths\n"
+       << "  can be given and are reported together with aggregate stats.\n\n"
+       << "Options:\n"
+       << "  --flat           Don't descend into subdirectories\n"
+       << "  -j, --threads N  Use N worker threads (default: all logical cores)\n"
+       << "  --time           Print elapsed time and throughput to stderr\n"
+       << "  -h, --help       Show this help\n"
+       << "  -v, --version    Show version info\n"
+       << "  --update         Check for updates\n"
+       << "  --               Treat all following arguments as paths\n";
+}
+
+// Command line as UTF-8 strings. On Windows, argv is in the ANSI code
+// page, which can't represent e.g. CJK folder names on a Western system --
+// such a path couldn't even be passed in. Take the wide command line
+// instead and convert it.
+std::vector<std::string> utf8_args(int argc, char* argv[]) {
+    std::vector<std::string> args;
+#ifdef _WIN32
+    int wargc = 0;
+    if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+        for (int i = 1; i < wargc; ++i) {
+            const std::wstring w(wargv[i]);
+            int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+            std::string s(static_cast<size_t>(n), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+            args.push_back(std::move(s));
+        }
+        LocalFree(wargv);
+        return args;
+    }
+#endif
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    return args;
+}
+
+std::filesystem::path path_from_utf8(const std::string& s) {
+    return std::filesystem::u8path(s);
+}
+
+// Upper bound on --threads: without one, `--threads 4000000000` tried to
+// create billions of OS threads (observed >700k before it was killed).
+constexpr long kMaxThreads = 256;
+
+bool parse_threads(const std::string& value, unsigned& out) {
+    char* end = nullptr;
+    long v = std::strtol(value.c_str(), &end, 10);
+    if (value.empty() || *end != '\0' || v <= 0) return false;
+    out = static_cast<unsigned>(std::min(v, kMaxThreads));
+    return true;
+}
+
+} // anonymous namespace
+
 int main(int argc, char* argv[]) {
     std::ios::sync_with_stdio(false);
-    
-    if (argc >= 2) {
-        if (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-v") == 0) {
+#ifdef _WIN32
+    // File names are printed as UTF-8; make the console interpret them so.
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+
+    // ---- Argument parsing: flags anywhere, several paths, "--" ends flags,
+    // unknown flags are an error (they used to be silently ignored,
+    // so a typo like "--flta" quietly did a full recursive scan).
+    const std::vector<std::string> args = utf8_args(argc, argv);
+    bool recursive = true;
+    bool show_time = false;
+    unsigned requested_threads = 0; // 0 = hardware_concurrency()
+    std::vector<std::string> paths;
+    bool flags_done = false;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (flags_done || a.empty() || a[0] != '-' || a == "-") {
+            paths.push_back(a);
+            continue;
+        }
+        if (a == "--") {
+            flags_done = true;
+        } else if (a == "-h" || a == "--help") {
+            print_usage(std::cout);
+            return 0;
+        } else if (a == "-v" || a == "--version") {
             print_version();
             return 0;
-        }
-        if (std::strcmp(argv[1], "--update") == 0) {
+        } else if (a == "--update") {
             check_update();
             return 0;
+        } else if (a == "--flat") {
+            recursive = false;
+        } else if (a == "--time") {
+            show_time = true;
+        } else if (a == "--threads" || a == "-j") {
+            if (i + 1 >= args.size() || !parse_threads(args[i + 1], requested_threads)) {
+                std::cerr << "Error: " << a << " expects a positive number\n";
+                return 2;
+            }
+            ++i;
+        } else if (a.rfind("--threads=", 0) == 0) {
+            if (!parse_threads(a.substr(10), requested_threads)) {
+                std::cerr << "Error: --threads expects a positive number\n";
+                return 2;
+            }
+        } else {
+            std::cerr << "Error: unknown option '" << a << "' (see --help)\n";
+            return 2;
         }
     }
-    
-    if (argc < 2 || std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
-        std::cout << "FastLog v" << VERSION << " - Ultra High-Performance Text Analyzer\n\n"
-                  << "Usage:\n"
-                  << "  fastlog <file>              Analyze single file\n"
-                  << "  fastlog <directory>         Analyze directory (recursive)\n"
-                  << "  fastlog <directory> --flat  Non-recursive\n\n"
-                  << "Options:\n"
-                  << "  -h, --help      Show this help\n"
-                  << "  -v, --version   Show version info\n"
-                  << "  --update        Check for updates\n";
-        return argc < 2 ? 1 : 0;
-    }
-    
-    std::filesystem::path path(argv[1]);
-    if (!std::filesystem::exists(path)) {
-        std::cerr << "Error: Path does not exist: " << argv[1] << "\n";
+
+    if (paths.empty()) {
+        print_usage(std::cerr);
         return 1;
     }
-    
-    bool recursive = !(argc >= 3 && std::strcmp(argv[2], "--flat") == 0);
+
+    unsigned hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads == 0) hw_threads = 4;
+    ThreadPool pool(requested_threads > 0 ? requested_threads : hw_threads);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool any_failed = false;
 
     try {
-        if (std::filesystem::is_regular_file(path)) {
-            FileStats s = Analyzer::analyze_file(path);
-            // A file that couldn't be opened used to print as a
-            // normal (all-zero) result with exit code 0; report it as an
-            // error and fail instead.
-            if (!s.ok()) { print_error(s); return 1; }
-            print_stats(s);
-        } else if (std::filesystem::is_directory(path)) {
-            auto stats = Analyzer::analyze_directory(path, recursive);
-            if (stats.empty()) { std::cout << "No text files found.\n"; return 0; }
-
-            // One unreadable file no longer poisons the whole
-            // batch's output -- every other file still gets printed and
-            // aggregated -- but the process now exits non-zero and lists
-            // which files failed, instead of silently succeeding.
-            bool any_failed = false;
-            std::vector<FileStats> ok_stats;
-            ok_stats.reserve(stats.size());
-            for (const auto& s : stats) {
-                if (s.ok()) {
-                    print_stats(s);
-                    std::cout << "\n";
-                    ok_stats.push_back(s);
-                } else {
-                    print_error(s);
-                    any_failed = true;
-                }
+        // ---- Collect every file to analyze. With one path, names are
+        // reported relative to it (or just the file name); with several,
+        // they're prefixed with the path as given, so they stay unique.
+        const bool multi = paths.size() > 1;
+        std::vector<InputEntry> entries;
+        for (const std::string& p : paths) {
+            const std::filesystem::path path = path_from_utf8(p);
+            std::error_code ec;
+            const auto st = std::filesystem::status(path, ec);
+            if (ec || !std::filesystem::exists(st)) {
+                std::cerr << "Error: Path does not exist: " << p << "\n";
+                any_failed = true;
+                continue;
             }
-            if (ok_stats.size() > 1) print_aggregate(Analyzer::aggregate(ok_stats));
+            if (std::filesystem::is_directory(st)) {
+                std::string prefix;
+                if (multi) {
+                    prefix = p;
+                    if (prefix.back() != '/' && prefix.back() != '\\') {
+                        prefix += static_cast<char>(std::filesystem::path::preferred_separator);
+                    }
+                }
+                auto listed = Analyzer::list_directory(path, recursive, prefix);
+                entries.insert(entries.end(), std::make_move_iterator(listed.begin()),
+                               std::make_move_iterator(listed.end()));
+            } else {
+                // Explicitly named files are always analyzed, whatever
+                // their extension.
+                uint64_t size = std::filesystem::file_size(path, ec);
+                std::string display;
+                if (multi) {
+                    display = p;
+                } else {
+                    auto u8 = path.filename().u8string();
+                    display.assign(u8.begin(), u8.end());
+                }
+                entries.push_back({path, ec ? 0 : size, display});
+            }
+        }
+
+        if (entries.empty()) {
             if (any_failed) return 1;
+            std::cout << "No text files found.\n";
+            return 0;
+        }
+
+        const auto stats = Analyzer::analyze_files(entries, pool);
+
+        // An unreadable file is reported on stderr and makes the exit
+        // code non-zero, but doesn't hide the other files' results.
+        std::vector<FileStats> ok_stats;
+        ok_stats.reserve(stats.size());
+        const bool several = stats.size() > 1;
+        for (const auto& s : stats) {
+            if (s.ok()) {
+                print_stats(s);
+                if (several) std::cout << "\n";
+                ok_stats.push_back(s);
+            } else {
+                print_error(s);
+                any_failed = true;
+            }
+        }
+        if (ok_stats.size() > 1) print_aggregate(Analyzer::aggregate(ok_stats));
+        std::cout.flush();
+
+        if (show_time) {
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            uint64_t bytes = 0;
+            for (const auto& s : ok_stats) bytes += s.total_bytes;
+            std::cerr << "elapsed=" << std::fixed << std::setprecision(1) << secs * 1000.0 << " ms, "
+                      << format_bytes(bytes) << " in " << ok_stats.size() << " file(s), "
+                      << std::setprecision(2) << (secs > 0 ? bytes / secs / 1e9 : 0.0) << " GB/s, "
+                      << pool.size() << " threads\n";
         }
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
     }
-    return 0;
+    return any_failed ? 1 : 0;
 }
+

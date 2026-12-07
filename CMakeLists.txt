@@ -42,6 +42,15 @@ endif()
 # "Enable multithreading to use std::thread" at runtime. find_package
 # handles both -pthread (compile) and -lpthread (link) correctly across
 # toolchains, unlike hand-adding "-pthread" to flags.
+# MinGW links libstdc++/libgcc/winpthread dynamically by default, but the
+# NSIS installer ships fastlog.exe alone -- on a machine without MinGW on
+# PATH it doesn't start at all, and with a *different* libstdc++-6.dll
+# earlier on PATH (e.g. Git for Windows') it dies with 0xC0000139 (entry
+# point not found). Link the runtime statically so the .exe is standalone.
+if(MINGW)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
+endif()
+
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
@@ -55,7 +64,7 @@ target_link_libraries(fastlog PRIVATE Threads::Threads)
 
 # Windows braucht wininet für Update-Check
 if(WIN32)
-    target_link_libraries(fastlog PRIVATE wininet)
+    target_link_libraries(fastlog PRIVATE wininet shell32)
 endif()
 
 # Für cmake install falls jemand das braucht
@@ -107,3 +116,44 @@ set_tests_properties(cli_b1_non_ascii_encoding PROPERTIES
 # the bug away in that context.
 add_executable(cli_regression_test tests/cli_regression.cpp)
 add_test(NAME cli_kernel_regression COMMAND cli_regression_test $<TARGET_FILE:fastlog>)
+
+# A UTF-8 BOM is metadata, not content: a pure-ASCII file with a BOM must
+# report 100% ASCII and a first-line length that excludes the 3 BOM bytes.
+add_test(NAME cli_bom_not_counted_as_content
+         COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bom_ascii.txt")
+set_tests_properties(cli_bom_not_counted_as_content PROPERTIES
+    PASS_REGULAR_EXPRESSION "max_line_length=3[\r\n]+encoding=UTF-8 [(]BOM[)].*ascii_ratio=100[.]00%")
+
+# --flat must be honored in any position after the path, not only argv[2].
+add_test(NAME cli_flat_after_threads
+         COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/flat_dir" --threads 2 --flat)
+set_tests_properties(cli_flat_after_threads PROPERTIES
+    PASS_REGULAR_EXPRESSION "file=top.txt" FAIL_REGULAR_EXPRESSION "nested.txt")
+
+# --threads with a missing/non-numeric value is an error, not silently ignored.
+add_test(NAME cli_threads_invalid_fails
+         COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bom_ascii.txt" --threads abc)
+set_tests_properties(cli_threads_invalid_fails PROPERTIES WILL_FAIL TRUE)
+
+# A huge --threads value is clamped instead of spawning billions of threads.
+add_test(NAME cli_threads_huge_clamped
+         COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bom_ascii.txt" --threads 4000000000)
+set_tests_properties(cli_threads_huge_clamped PROPERTIES TIMEOUT 10 PASS_REGULAR_EXPRESSION "lines=1")
+
+# Unknown options are an error (exit 2), not silently ignored.
+add_test(NAME cli_unknown_option_fails COMMAND fastlog --flta "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/latin1.txt")
+set_tests_properties(cli_unknown_option_fails PROPERTIES WILL_FAIL TRUE)
+
+# UTF-16 files get their own scanner: 2 lines "hi" / "world", CRLF.
+add_test(NAME cli_utf16_le COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/utf16le_bom.txt")
+set_tests_properties(cli_utf16_le PROPERTIES
+    PASS_REGULAR_EXPRESSION "lines=2[\r\n]+.*max_line_length=5[\r\n]+encoding=UTF-16 LE[\r\n]+line_ending=CRLF")
+
+# Invalid UTF-8 (Latin-1 bytes) is reported as 8-bit, not as UTF-8.
+add_test(NAME cli_latin1_detected COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/latin1.txt")
+set_tests_properties(cli_latin1_detected PROPERTIES PASS_REGULAR_EXPRESSION "encoding=8-bit")
+
+# Directory scans report paths relative to the root, so same-named files
+# in different subdirectories are distinguishable.
+add_test(NAME cli_relative_names COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/flat_dir")
+set_tests_properties(cli_relative_names PROPERTIES PASS_REGULAR_EXPRESSION "file=sub[/\\]nested.txt")

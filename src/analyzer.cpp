@@ -1,159 +1,47 @@
 #include "analyzer.hpp"
+#include "io.hpp"
+#include "kernel/chunking.hpp"
 #include "kernel/dispatch.hpp"
-#include <thread>
-#include <atomic>
-#include <vector>
+#include "kernel/utf16.hpp"
+#include "pool.hpp"
 #include <algorithm>
-#include <cerrno>
+#include <cctype>
 #include <cstring>
 #include <cwchar>
-#include <functional>
 
 #ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
     #include <windows.h>
-#else
-    #include <sys/mman.h>
-    #include <sys/stat.h>
-    #include <fcntl.h>
-    #include <unistd.h>
 #endif
 
 namespace fastlog {
 
-namespace {
-
-struct MappedFile {
-    const char* data = nullptr;
-    size_t size = 0;
-    unsigned long last_error = 0; // GetLastError() / errno at the point open() failed
-#ifdef _WIN32
-    HANDLE file_handle = INVALID_HANDLE_VALUE;
-    HANDLE mapping_handle = nullptr;
-#else
-    int fd = -1;
-#endif
-
-    ~MappedFile() { close(); }
-    MappedFile() = default;
-    MappedFile(const MappedFile&) = delete;
-    MappedFile& operator=(const MappedFile&) = delete;
-
-    bool open(const std::filesystem::path& path) {
-#ifdef _WIN32
-        // FILE_SHARE_READ alone means a file another process has
-        // open for writing -- the normal state of an active log file,
-        // FastLog's primary use case -- cannot be opened at all. Sharing
-        // WRITE and DELETE too lets us read a file while it's still being
-        // appended to or rotated.
-        file_handle = CreateFileW(path.c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file_handle == INVALID_HANDLE_VALUE) { last_error = GetLastError(); return false; }
-
-        LARGE_INTEGER file_size;
-        if (!GetFileSizeEx(file_handle, &file_size)) {
-            last_error = GetLastError();
-            CloseHandle(file_handle);
-            file_handle = INVALID_HANDLE_VALUE;
-            return false;
-        }
-        size = static_cast<size_t>(file_size.QuadPart);
-        if (size == 0) return true;
-
-        mapping_handle = CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!mapping_handle) {
-            last_error = GetLastError();
-            CloseHandle(file_handle);
-            file_handle = INVALID_HANDLE_VALUE;
-            return false;
-        }
-
-        data = static_cast<const char*>(MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, 0));
-        if (!data) {
-            last_error = GetLastError();
-            CloseHandle(mapping_handle);
-            CloseHandle(file_handle);
-            mapping_handle = nullptr;
-            file_handle = INVALID_HANDLE_VALUE;
-            return false;
-        }
-#else
-        fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) { last_error = static_cast<unsigned long>(errno); return false; }
-
-        struct stat st;
-        if (fstat(fd, &st) < 0) {
-            last_error = static_cast<unsigned long>(errno);
-            ::close(fd); fd = -1; return false;
-        }
-
-        size = static_cast<size_t>(st.st_size);
-        if (size == 0) return true;
-
-        data = static_cast<const char*>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
-        if (data == MAP_FAILED) {
-            last_error = static_cast<unsigned long>(errno);
-            data = nullptr; ::close(fd); fd = -1; return false;
-        }
-        // MADV_SEQUENTIAL (2) and MADV_WILLNEED (3) are plain enum
-        // *values*, not bitmasks -- `2 | 3 == 3`, so ORing them together
-        // silently discarded the sequential-access hint and left only
-        // MADV_WILLNEED in effect. They need two separate calls.
-        madvise(const_cast<char*>(data), size, MADV_SEQUENTIAL);
-        madvise(const_cast<char*>(data), size, MADV_WILLNEED);
-#endif
-        return true;
-    }
-
-    // Turns the raw error code captured above into a human
-    // readable string for FileStats::error_message. Only ever called
-    // after open() has already returned false, so the extra formatting
-    // work never touches the (hot) success path.
-    std::string describe_error() const {
-#ifdef _WIN32
-        char buf[256];
-        DWORD len = FormatMessageA(
-            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-            nullptr, static_cast<DWORD>(last_error), 0, buf, sizeof(buf), nullptr);
-        if (len == 0) return "Win32 error " + std::to_string(last_error);
-        std::string msg(buf, len);
-        while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
-        return msg;
-#else
-        return std::strerror(static_cast<int>(last_error));
-#endif
-    }
-    
-    void close() {
-#ifdef _WIN32
-        if (data) { UnmapViewOfFile(data); data = nullptr; }
-        if (mapping_handle) { CloseHandle(mapping_handle); mapping_handle = nullptr; }
-        if (file_handle != INVALID_HANDLE_VALUE) { CloseHandle(file_handle); file_handle = INVALID_HANDLE_VALUE; }
-#else
-        if (data && size > 0) { munmap(const_cast<char*>(data), size); data = nullptr; }
-        if (fd >= 0) { ::close(fd); fd = -1; }
-#endif
-        size = 0;
-    }
-};
-
-} // anonymous namespace
+namespace fs = std::filesystem;
 
 namespace {
 
-// Single shared table of extensions FastLog treats as text, used
-// identically on Windows and Linux. Deliberately has no ""
-// wildcard entry -- the pre-rewrite Linux table had one, which combined
-// with std::filesystem::path::extension() returning "" both for
-// extension-less names AND for dotfiles like ".gitignore", silently
-// matched literally any name with no "real" extension; the dedicated
-// ".gitignore"/".env"/".dockerignore"/".editorconfig" entries the old
-// table also listed could therefore never actually be reached (verified
-// empirically: path(".gitignore").extension() == ""). The explicit
-// "extension-less name" check in looks_like_text_file() below now handles
-// all of those cases directly and identically on both platforms, instead
-// of relying on that accidental match.
+std::string to_utf8(const fs::path& p) {
+    auto u8 = p.u8string(); // never throws for unrepresentable chars, unlike string() on Windows
+    return std::string(u8.begin(), u8.end());
+}
+
+#ifdef _WIN32
+std::string to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Which files count as text in a directory scan
+// ---------------------------------------------------------------------------
+
+// Single shared table, used identically on Windows and Linux.
 constexpr const char* kTextExtensions[] = {
     ".txt", ".log", ".csv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
     ".md", ".markdown", ".ini", ".cfg", ".conf", ".config",
@@ -170,268 +58,381 @@ bool extension_is_known_text(std::string ext) {
     return false;
 }
 
-// One rule, applied identically on both platforms, for "is this
-// a text file FastLog should analyze". Previously Windows rejected every
-// extension-less file while Linux accepted them all (see the comment on
-// kTextExtensions above) -- the same directory tree produced different
-// results depending on OS. This keeps the more useful of the two previous
-// behaviors (accept extension-less names: LICENSE, Makefile, Dockerfile
-// are common and clearly text) on both platforms.
+// Extension-less names (LICENSE, Makefile) and dotfiles (.gitignore)
+// are accepted on both platforms; otherwise the extension must be known.
 bool looks_like_text_file(const std::string& filename) {
     size_t dot = filename.rfind('.');
-    // No dot at all, or the only dot is the leading character of a
-    // dotfile (".gitignore", ".bashrc", ...): treat as extension-less.
     if (dot == std::string::npos || dot == 0) return true;
     return extension_is_known_text(filename.substr(dot));
 }
 
 #ifdef _WIN32
-// Operates on just the file name (see scan_directory_native's
-// call site below), not the accumulated full path -- the pre-rewrite
-// version searched for the last '.' in the WHOLE path, so a dot in a
-// parent directory's name (e.g. "C:\v1.0\LICENSE") could be mistaken for
-// this file's extension.
+// Looks at the file NAME only, never the accumulated path, so a dot in
+// a parent directory ("C:\v1.0\LICENSE") isn't taken for an extension.
 bool looks_like_text_file(const wchar_t* filename) {
     const wchar_t* dot = std::wcsrchr(filename, L'.');
-    if (!dot || dot == filename) return true; // no dot, or dotfile
-
+    if (!dot || dot == filename) return true;
     std::string ext;
-    for (const wchar_t* p = dot; *p; ++p) {
-        // Every recognized extension is ASCII; a non-ASCII character here
-        // just means "won't match anything", same as any other
-        // unrecognized extension, so a lossy narrow-cast is fine.
-        ext += (*p <= 0x7F) ? static_cast<char>(*p) : '\xFF';
-    }
+    for (const wchar_t* p = dot; *p; ++p) ext += (*p <= 0x7F) ? static_cast<char>(*p) : '\xFF';
     return extension_is_known_text(ext);
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Scheduling constants
+// ---------------------------------------------------------------------------
+
+// Below 4 MB, splitting a file costs more (boundary search, task overhead)
+// than it saves. Also the line between "large" and "small" files in
+// analyze_files.
+constexpr uint64_t kSplitThresholdBytes = 4ull * 1024 * 1024;
+
+// ~4 chunks per thread (slack for uneven chunks), but never below
+// kSplitThresholdBytes per chunk.
+size_t compute_chunk_count(uint64_t content_size, unsigned num_threads) noexcept {
+    constexpr size_t kChunksPerThreadTarget = 4;
+    uint64_t desired = static_cast<uint64_t>(num_threads) * kChunksPerThreadTarget;
+    uint64_t by_size = std::max<uint64_t>(1, content_size / kSplitThresholdBytes);
+    return static_cast<size_t>(std::min(desired, by_size));
+}
+
+// ---------------------------------------------------------------------------
+// Encoding detection
+// ---------------------------------------------------------------------------
+
+enum class TextMode { Bytes, Utf16LE, Utf16BE };
+
+struct Detected {
+    TextMode mode = TextMode::Bytes;
+    size_t bom_len = 0;
+};
+
+// BOM first; without one, UTF-16 is recognized by its NUL-byte pattern:
+// mostly-ASCII UTF-16 LE has a zero in (nearly) every odd byte and almost
+// none in even ones (BE: the reverse). Plain 8-bit text has no NULs at all.
+Detected detect_encoding(const unsigned char* p, size_t n) noexcept {
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return {TextMode::Bytes, 3};
+    if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) return {TextMode::Utf16LE, 2};
+    if (n >= 2 && p[0] == 0xFE && p[1] == 0xFF) return {TextMode::Utf16BE, 2};
+
+    size_t pairs = std::min<size_t>(n, 4096) / 2;
+    if (pairs < 4) return {};
+    size_t zero_even = 0, zero_odd = 0;
+    for (size_t i = 0; i < pairs; ++i) {
+        zero_even += (p[2 * i] == 0);
+        zero_odd += (p[2 * i + 1] == 0);
+    }
+    if (zero_odd * 10 >= pairs * 7 && zero_even * 20 < pairs) return {TextMode::Utf16LE, 0};
+    if (zero_even * 10 >= pairs * 7 && zero_odd * 20 < pairs) return {TextMode::Utf16BE, 0};
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Range scanning
+// ---------------------------------------------------------------------------
+
+// Scans file bytes [begin, end) as one stream, reading kReadBlockBytes at a
+// time into `buf`. If `prefilled` > begin, `buf` already holds file bytes
+// [0, prefilled), so the first block isn't read twice. Returns false on a
+// read error (f.error() says which).
+bool scan_byte_range(InputFile& f, uint64_t begin, uint64_t end, char* buf, size_t prefilled,
+                     kernel::ScanResult& r) {
+    kernel::ScanState st;
+    uint64_t off = begin;
+    if (prefilled > begin) {
+        uint64_t stop = std::min<uint64_t>(prefilled, end);
+        kernel::scan(buf + begin, static_cast<size_t>(stop - begin), r, st);
+        off = stop;
+    }
+    while (off < end) {
+        size_t want = static_cast<size_t>(std::min<uint64_t>(kReadBlockBytes, end - off));
+        size_t got = f.read_at(off, buf, want);
+        if (got) kernel::scan(buf, got, r, st);
+        off += got;
+        if (got < want) break; // file shrank, or read error
+    }
+    kernel::finish(r, st);
+    return f.error() == 0;
+}
+
+bool scan_utf16_range(InputFile& f, uint64_t begin, uint64_t end, bool big_endian, char* buf, size_t prefilled,
+                      kernel::ScanResult& r) {
+    kernel::utf16::State st;
+    uint64_t off = begin;
+    auto* ubuf = reinterpret_cast<const unsigned char*>(buf);
+    if (prefilled > begin) {
+        uint64_t stop = std::min<uint64_t>(prefilled, end);
+        kernel::utf16::scan(ubuf + begin, static_cast<size_t>(stop - begin), big_endian, r, st);
+        off = stop;
+    }
+    while (off < end) {
+        size_t want = static_cast<size_t>(std::min<uint64_t>(kReadBlockBytes, end - off));
+        size_t got = f.read_at(off, buf, want);
+        if (got) kernel::utf16::scan(ubuf, got, big_endian, r, st);
+        off += got;
+        if (got < want) break;
+    }
+    kernel::utf16::finish(r, st);
+    return f.error() == 0;
+}
+
 } // anonymous namespace
 
-FileStats Analyzer::analyze_file(const std::filesystem::path& filepath) {
+// ===========================================================================
+// analyze_file
+// ===========================================================================
+
+FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
     FileStats result;
-    result.filename = filepath.filename().string();
-    
-    MappedFile mf;
-    if (!mf.open(filepath)) {
-        // Previously fell through to `return result` with a
-        // silently all-zero FileStats, printed as if it were a genuinely
-        // empty file -- an unreadable file (permissions, an in-use lock
-        // even the wider sharing flags don't cover, a race with deletion
-        // between directory listing and open, ...) looked identical to a
-        // 0-byte one, and the process still exited 0.
+    result.filename = to_utf8(filepath.filename());
+
+    const fs::path os_path = native_long_path(filepath);
+    InputFile f;
+    if (!f.open(os_path)) {
+        // An unreadable file is an error, not a silently empty result.
         result.status = FileStats::Status::OpenFailed;
-        result.error_message = mf.describe_error();
+        result.error_message = f.describe_error();
         return result;
     }
 
-    result.total_bytes = mf.size;
-    if (mf.size == 0) return result;
-    
-    // Gucken ob da ein BOM am Anfang ist - UTF-8, UTF-16 LE/BE etc
-    const unsigned char* bom = reinterpret_cast<const unsigned char*>(mf.data);
-    if (mf.size >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
-        result.has_bom = true;
-        result.encoding_type = 2;
-    } else if (mf.size >= 2 && bom[0] == 0xFF && bom[1] == 0xFE) {
-        result.has_bom = true;
-        result.encoding_type = 3;
-    } else if (mf.size >= 2 && bom[0] == 0xFE && bom[1] == 0xFF) {
-        result.has_bom = true;
-        result.encoding_type = 4;
+    const uint64_t size = f.size();
+    result.total_bytes = size;
+    if (size == 0) return result;
+
+    // First block: needed anyway, and enough for BOM / UTF-16 detection.
+    // For files up to 1 MiB (the vast majority in a directory scan) this
+    // single read is the only I/O.
+    char* buf = thread_read_buffer();
+    const size_t first = f.read_at(0, buf, static_cast<size_t>(std::min<uint64_t>(size, kReadBlockBytes)));
+    if (first == 0 && f.error()) {
+        result.status = FileStats::Status::ReadFailed;
+        result.error_message = f.describe_error();
+        return result;
     }
-    
-    // One fused pass over the whole file replaces the old
-    // count_chars() + find_newlines() double scan and the nl_positions
-    // array -- see src/kernel/avx2.hpp and scalar.hpp for the
-    // algorithm. This also collapses the pre-rewrite code's separate
-    // single-threaded and multi-threaded branches (which duplicated the
-    // line-length/CRLF/empty-line logic and its "unterminated final line"
-    // special case) into one path; multi-threaded scanning of a single
-    // large file is done via the thread pool and
-    // kernel::compute_chunk_bounds, layered on top of this same
-    // single-chunk call rather than replacing it.
-    kernel::ScanResult scan = kernel::scan_range(mf.data, mf.size);
+
+    const Detected det = detect_encoding(reinterpret_cast<const unsigned char*>(buf), first);
+    result.has_bom = det.bom_len > 0;
+
+    kernel::ScanResult scan;
+    bool ok = true;
+    std::string error;
+
+    if (det.mode != TextMode::Bytes) {
+        ok = scan_utf16_range(f, det.bom_len, size, det.mode == TextMode::Utf16BE, buf, first, scan);
+    } else if (size - det.bom_len < kSplitThresholdBytes || pool.size() <= 1) {
+        ok = scan_byte_range(f, det.bom_len, size, buf, first, scan);
+    } else {
+        // Large file: split [bom_len, size) into newline-snapped chunks
+        // (every chunk holds only complete lines, so per-chunk results
+        // simply add up) and scan them on the pool. Boundaries are found
+        // by reading a small window at each nominal split point.
+        const size_t chunk_count = compute_chunk_count(size - det.bom_len, pool.size());
+        std::vector<char> window(64 * 1024);
+        auto bounds = kernel::compute_chunk_bounds(det.bom_len, size, chunk_count, [&](uint64_t from) -> uint64_t {
+            for (uint64_t off = from; off < size;) {
+                size_t got = f.read_at(off, window.data(),
+                                       static_cast<size_t>(std::min<uint64_t>(window.size(), size - off)));
+                if (got == 0) return size;
+                if (const void* p = std::memchr(window.data(), '\n', got)) {
+                    return off + static_cast<uint64_t>(static_cast<const char*>(p) - window.data()) + 1;
+                }
+                off += got;
+            }
+            return size;
+        });
+
+        struct Part {
+            kernel::ScanResult r;
+            bool ok = true;
+            std::string error;
+        };
+        const size_t n = bounds.size() - 1;
+        std::vector<Part> parts(n);
+        // `buf` is not used past this point -- the calling thread runs
+        // chunk tasks too, and they reuse its thread-local buffer.
+        pool.parallel_for(n, [&](size_t i) {
+            const uint64_t a = bounds[i], b = bounds[i + 1];
+            if (b <= a) return; // degenerate empty chunk
+            // Own handle per chunk: a synchronous Windows handle serializes
+            // all I/O issued through it, which would defeat the point.
+            InputFile cf;
+            if (!cf.open(os_path) || !scan_byte_range(cf, a, b, thread_read_buffer(), 0, parts[i].r)) {
+                parts[i].ok = false;
+                parts[i].error = cf.describe_error();
+            }
+        });
+        for (const auto& p : parts) {
+            scan.merge(p.r);
+            if (!p.ok && ok) { ok = false; error = p.error; }
+        }
+    }
+
+    if (!ok) {
+        result.status = FileStats::Status::ReadFailed;
+        result.error_message = error.empty() ? f.describe_error() : error;
+        return result;
+    }
+
+    // Encoding: BOM/UTF-16 decided above; for 8-bit text, the validator
+    // decides between ASCII, UTF-8, and "some 8-bit code page".
+    uint64_t non_ascii_chars = scan.non_ascii_chars;
+    if (det.mode == TextMode::Utf16LE) {
+        result.encoding = FileStats::Encoding::UTF16LE;
+    } else if (det.mode == TextMode::Utf16BE) {
+        result.encoding = FileStats::Encoding::UTF16BE;
+    } else if (scan.non_ascii_chars == 0) {
+        result.encoding = FileStats::Encoding::ASCII;
+    } else if (scan.invalid_sequences == 0) {
+        result.encoding = FileStats::Encoding::UTF8;
+        non_ascii_chars = scan.non_ascii_chars - scan.utf8_continuation; // characters, not bytes
+    } else {
+        result.encoding = FileStats::Encoding::EightBit;
+    }
 
     result.stats.delimiters = scan.delimiters;
-    result.stats.non_ascii_chars = scan.non_ascii_chars;
     result.stats.ascii_chars = scan.ascii_chars;
+    result.stats.non_ascii_chars = non_ascii_chars;
+    result.stats.invalid_sequences = scan.invalid_sequences;
     result.stats.crlf_count = scan.crlf_count;
     result.stats.lf_count = scan.lf_count;
     result.stats.lines = scan.lines;
     result.stats.empty_lines = scan.empty_lines;
     result.stats.line_length_sum = scan.line_length_sum;
     result.stats.max_line_length = scan.max_line_length;
-
-    // Fold in the file's one possible unterminated final line (no
-    // trailing '\n') exactly once -- replaces the two near-duplicate
-    // "if (data[size-1] != '\n')" blocks that existed in the pre-rewrite
-    // single- and multi-threaded code paths.
-    if (scan.tail_len > 0) {
-        result.stats.lines++;
-        result.stats.line_length_sum += scan.tail_len;
-        if (scan.tail_len > result.stats.max_line_length) {
-            result.stats.max_line_length = scan.tail_len;
-        }
-    }
-
-    // Encoding raten wenn kein BOM da ist - ASCII wenn nur ascii chars, sonst UTF-8
-    if (!result.has_bom) {
-        result.encoding_type = (result.stats.non_ascii_chars == 0) ? 0 : 1;
-    }
-    
     return result;
 }
 
-// Native directory scanning - viel schneller als std::filesystem bei vielen files
+// ===========================================================================
+// Paths and directory listing
+// ===========================================================================
+
+fs::path Analyzer::native_long_path(const fs::path& p) {
+#ifdef _WIN32
+    if (p.native().rfind(L"\\\\?\\", 0) == 0) return p; // already long-path form (directory listings)
+    std::error_code ec;
+    fs::path abs = fs::absolute(p, ec);
+    if (ec) return p;
+    // "\\?\" turns off all path normalization, so ".." and "/" must be
+    // resolved first.
+    std::wstring w = abs.lexically_normal().make_preferred().native();
+    if (w.rfind(L"\\\\?\\", 0) == 0) return fs::path(w);
+    if (w.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
+    return fs::path(L"\\\\?\\" + w);
+#else
+    return p;
+#endif
+}
+
 #ifdef _WIN32
 namespace {
 
-void scan_directory_native(
-    const std::wstring& dir_path,
-    bool recursive,
-    std::vector<std::filesystem::path>& out_files,
-    const std::function<bool(const wchar_t*)>& filter
-) {
-    std::wstring search_path = dir_path;
-    if (!search_path.empty() && search_path.back() != L'\\' && search_path.back() != L'/') {
-        search_path += L'\\';
-    }
-    search_path += L'*';
-    
-    WIN32_FIND_DATAW find_data;
-    HANDLE find_handle = FindFirstFileExW(
-        search_path.c_str(),
-        FindExInfoBasic,           // Schneller - brauchen keinen short name
-        &find_data,
-        FindExSearchNameMatch,
-        nullptr,
-        FIND_FIRST_EX_LARGE_FETCH  // Batch fetching für mehr speed
-    );
-    
-    if (find_handle == INVALID_HANDLE_VALUE) return;
-    
-    std::wstring base_path = dir_path;
-    if (!base_path.empty() && base_path.back() != L'\\' && base_path.back() != L'/') {
-        base_path += L'\\';
-    }
-    
+// Native enumeration -- much faster than std::filesystem for many files.
+// `rel` is the path relative to the scan root, for the display name.
+void scan_directory_native(const std::wstring& dir_path, const std::wstring& rel, bool recursive,
+                           const std::string& prefix, std::vector<InputEntry>& out) {
+    std::wstring base = dir_path;
+    if (!base.empty() && base.back() != L'\\') base += L'\\';
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((base + L'*').c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return; // unreadable directory: skip, not fatal
+
     do {
-        // Skip . und ..
-        if (find_data.cFileName[0] == L'.') {
-            if (find_data.cFileName[1] == L'\0') continue;
-            if (find_data.cFileName[1] == L'.' && find_data.cFileName[2] == L'\0') continue;
+        if (fd.cFileName[0] == L'.' &&
+            (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) {
+            continue;
         }
-        
-        std::wstring full_path = base_path + find_data.cFileName;
-        
-        if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            // A directory junction/symlink (FILE_ATTRIBUTE_REPARSE_POINT)
-            // can point back at one of its own ancestors, which would make
-            // unconditional recursion loop forever. Skip reparse points --
-            // std::filesystem::recursive_directory_iterator (used on the
-            // Linux side below) doesn't follow symlinks by default either,
-            // so this brings Windows in line with that existing behavior
-            // rather than introducing a new restriction.
-            bool is_reparse_point = (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            if (recursive && !is_reparse_point) {
-                scan_directory_native(full_path, true, out_files, filter);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // Never follow junctions/symlinks -- they can point back
+            // at an ancestor and recurse forever.
+            if (recursive && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                scan_directory_native(base + fd.cFileName, rel + fd.cFileName + L'\\', true, prefix, out);
             }
-        } else {
-            // Reguläre file - check extension (pass just the file
-            // name, not the accumulated full path, so a dot in a parent
-            // directory's name can no longer be mistaken for this file's
-            // extension).
-            if (filter(find_data.cFileName)) {
-                out_files.emplace_back(full_path);
-            }
+        } else if (looks_like_text_file(fd.cFileName)) {
+            uint64_t size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            out.push_back({fs::path(base + fd.cFileName), size, prefix + to_utf8(rel + fd.cFileName)});
         }
-    } while (FindNextFileW(find_handle, &find_data));
-    
-    FindClose(find_handle);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
 } // anonymous namespace
 #endif
 
-std::vector<FileStats> Analyzer::analyze_directory(
-    const std::filesystem::path& dirpath, 
-    bool recursive
-) {
-    std::vector<std::filesystem::path> files;
-    
+std::vector<InputEntry> Analyzer::list_directory(const fs::path& dirpath, bool recursive,
+                                                 const std::string& display_prefix) {
+    std::vector<InputEntry> files;
 #ifdef _WIN32
-    // Native Windows API - deutlich schneller als std::filesystem. Extension
-    // matching itself now lives in the shared looks_like_text_file() above
-    // so both platforms agree on which files count as text.
-    auto filter = [](const wchar_t* filename) -> bool {
-        return looks_like_text_file(filename);
-    };
-
-    files.reserve(1024); // Vorallokieren für weniger reallocs
-    scan_directory_native(dirpath.wstring(), recursive, files, filter);
+    files.reserve(1024);
+    scan_directory_native(native_long_path(dirpath).native(), L"", recursive, display_prefix, files);
 #else
-    // Auf Linux/Mac bleibt std::filesystem erstmal - TODO: opendir/readdir
-    try {
-        if (recursive) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(dirpath)) {
-                if (entry.is_regular_file() && is_text_file(entry.path())) {
-                    files.push_back(entry.path());
-                }
-            }
-        } else {
-            for (const auto& entry : std::filesystem::directory_iterator(dirpath)) {
-                if (entry.is_regular_file() && is_text_file(entry.path())) {
-                    files.push_back(entry.path());
-                }
-            }
-        }
-    } catch (...) {
-        return {};
+    // A subdirectory we can't read used to throw out of the iterator and
+    // turn the WHOLE scan into "No text files found". Skip permission
+    // errors and use error_code overloads so a bad entry only costs itself.
+    auto consider = [&](const fs::directory_entry& entry) {
+        std::error_code ec;
+        if (!entry.is_regular_file(ec) || ec) return;
+        if (!looks_like_text_file(entry.path().filename().string())) return;
+        uint64_t size = entry.file_size(ec);
+        files.push_back({entry.path(), ec ? 0 : size, display_prefix + to_utf8(entry.path().lexically_relative(dirpath))});
+    };
+    std::error_code ec;
+    const auto opts = fs::directory_options::skip_permission_denied;
+    if (recursive) {
+        fs::recursive_directory_iterator it(dirpath, opts, ec), end;
+        for (; !ec && it != end; it.increment(ec)) consider(*it);
+    } else {
+        fs::directory_iterator it(dirpath, opts, ec), end;
+        for (; !ec && it != end; it.increment(ec)) consider(*it);
     }
 #endif
-    
-    if (files.empty()) return {};
-    
-    unsigned int num_threads = std::thread::hardware_concurrency();
-    if (num_threads == 0) num_threads = 4;
-    num_threads = std::min(num_threads, static_cast<unsigned int>(files.size()));
-    
+    return files;
+}
+
+// ===========================================================================
+// Many files
+// ===========================================================================
+
+std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool) {
+    // File- and intra-file parallelism are combined WITHOUT nesting one
+    // parallel_for inside another (the pre-rewrite per-file std::thread
+    // spawn inside a threaded directory scan caused num_threads^2
+    // thread blowup):
+    //   - Large files (>= kSplitThresholdBytes) run one at a time, biggest
+    //     first, each saturating the pool through its own chunking.
+    //   - Small files never chunk, so they all go through ONE flat
+    //     parallel_for, biggest first (LPT scheduling).
+    // Should a "small" file have grown past the threshold since listing,
+    // its analyze_file call nests a parallel_for inside a task -- safe,
+    // because a waiting ThreadPool thread helps drain the queue.
     std::vector<FileStats> results(files.size());
-    std::atomic<size_t> next_file{0};
-    
-    auto worker = [&]() {
-        while (true) {
-            size_t idx = next_file.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= files.size()) break;
-            results[idx] = analyze_file(files[idx]);
-        }
-    };
-    
-    std::vector<std::thread> threads;
-    for (unsigned int i = 1; i < num_threads; i++) {
-        threads.emplace_back(worker);
+    std::vector<size_t> large_idx, small_idx;
+    for (size_t i = 0; i < files.size(); ++i) {
+        (files[i].size >= kSplitThresholdBytes ? large_idx : small_idx).push_back(i);
     }
-    worker();
-    
-    for (auto& t : threads) t.join();
-    
+    auto by_size_desc = [&](size_t a, size_t b) { return files[a].size > files[b].size; };
+    std::sort(large_idx.begin(), large_idx.end(), by_size_desc);
+    std::sort(small_idx.begin(), small_idx.end(), by_size_desc);
+
+    for (size_t idx : large_idx) results[idx] = analyze_file(files[idx].path, pool);
+    pool.parallel_for(small_idx.size(), [&](size_t i) {
+        size_t idx = small_idx[i];
+        results[idx] = analyze_file(files[idx].path, pool);
+    });
+
+    for (size_t i = 0; i < files.size(); ++i) results[i].filename = files[i].display;
     return results;
+}
+
+std::vector<FileStats> Analyzer::analyze_directory(const fs::path& dirpath, bool recursive, ThreadPool& pool) {
+    return analyze_files(list_directory(dirpath, recursive), pool);
 }
 
 AggregateStats Analyzer::aggregate(const std::vector<FileStats>& file_stats) noexcept {
     AggregateStats agg;
     for (const auto& fs : file_stats) agg.add(fs);
     return agg;
-}
-
-bool Analyzer::is_text_file(const std::filesystem::path& filepath) {
-    // Delegates to the same looks_like_text_file() the
-    // Windows scan path uses, on just the file name -- see the comment on
-    // kTextExtensions above for why the old, separately-maintained
-    // per-platform tables disagreed on dotfiles and extension-less names.
-    return looks_like_text_file(filepath.filename().string());
-    // binary check skippen weil zu langsam - extension reicht
 }
 
 } // namespace fastlog
