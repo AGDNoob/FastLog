@@ -202,8 +202,10 @@ void test_utf8_validation() {
     const std::string pad(100, 'x'); // pushes the case into the SIMD block loop
     struct { const char* name; ScanFn fn; bool available; } kernels[] = {
         {"scalar", kernel::scalar::scan, true},
+#if FASTLOG_X86
         {"sse2", kernel::sse2::scan, kernel::cpu_supports_sse2()},
         {"avx2", kernel::avx2::scan, kernel::cpu_supports_avx2()},
+#endif
     };
     for (const auto& c : cases) {
         ScanResult r = whole(c.data);
@@ -309,8 +311,10 @@ void test_kernels_agree_with_oracle() {
 
     struct { const char* name; ScanFn fn; bool available; } kernels[] = {
         {"scalar", kernel::scalar::scan, true},
+#if FASTLOG_X86
         {"sse2", kernel::sse2::scan, kernel::cpu_supports_sse2()},
         {"avx2", kernel::avx2::scan, kernel::cpu_supports_avx2()},
+#endif
     };
 
     for (const auto& c : corpus) {
@@ -345,8 +349,10 @@ void test_randomized_streaming() {
     const size_t alpha_len = sizeof(alphabet) - 1;
 
     struct { const char* name; ScanFn fn; bool available; } kernels[] = {
+#if FASTLOG_X86
         {"sse2", kernel::sse2::scan, kernel::cpu_supports_sse2()},
         {"avx2", kernel::avx2::scan, kernel::cpu_supports_avx2()},
+#endif
     };
     for (int iter = 0; iter < 300; ++iter) {
         std::string s(rnd() % 3000, '\0');
@@ -394,8 +400,10 @@ void test_randomized_utf8_streaming() {
     };
 
     struct { const char* name; ScanFn fn; bool available; } kernels[] = {
+#if FASTLOG_X86
         {"sse2", kernel::sse2::scan, kernel::cpu_supports_sse2()},
         {"avx2", kernel::avx2::scan, kernel::cpu_supports_avx2()},
+#endif
     };
     for (int iter = 0; iter < 400; ++iter) {
         std::string s;

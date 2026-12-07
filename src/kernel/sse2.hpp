@@ -1,6 +1,9 @@
 #pragma once
 
+#include "arch.hpp"
 #include "types.hpp"
+
+#if FASTLOG_X86
 #include <emmintrin.h>
 
 namespace fastlog::kernel::sse2 {
@@ -107,3 +110,5 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
 }
 
 } // namespace fastlog::kernel::sse2
+
+#endif // FASTLOG_X86

@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <immintrin.h>
 #include <numeric>
 
 #ifdef FASTLOG_BENCH_COUNTERS
@@ -155,6 +154,9 @@ void MultiMatcher::find_scalar(const unsigned char* p, size_t begin, size_t n, s
     }
 }
 
+#if FASTLOG_X86
+#include <immintrin.h>
+
 #define FASTLOG_TEDDY __attribute__((target("avx2,bmi")))
 
 FASTLOG_TEDDY
@@ -204,6 +206,11 @@ void MultiMatcher::find_avx2(const unsigned char* p, size_t n, std::vector<Hit>&
     }
     find_scalar(p, i, n, out);
 }
+#else
+void MultiMatcher::find_avx2(const unsigned char* p, size_t n, std::vector<Hit>& out) const {
+    find_scalar(p, 0, n, out);
+}
+#endif // FASTLOG_X86
 
 void MultiMatcher::find(const char* p, size_t n, std::vector<Hit>& out) const {
     if (lits_.empty() || n == 0) return;
