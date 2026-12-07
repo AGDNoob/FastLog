@@ -3,11 +3,20 @@
 #include "../platform.hpp"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
 
 namespace fastlog::platform {
 
 void init_console() {
     // Terminals are UTF-8 already; nothing to do.
+}
+
+bool stdout_supports_color() {
+    if (!isatty(STDOUT_FILENO)) return false;
+    const char* term = std::getenv("TERM");
+    return term && std::strcmp(term, "dumb") != 0;
 }
 
 std::vector<std::string> utf8_args(int argc, char* argv[]) {

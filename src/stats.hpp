@@ -1,5 +1,7 @@
 #pragma once
 
+#include "inspect/result.hpp"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -56,6 +58,9 @@ struct FileStats {
     Encoding encoding = Encoding::ASCII;
     Status status = Status::Ok;
     std::string error_message; // populated iff status != Ok
+    std::string path_utf8;      // full path as opened (for reading lines back)
+    uint64_t data_start = 0;    // first byte after the BOM
+    inspect::Result insights;   // levels, keywords, matches (if inspected)
 
     bool ok() const noexcept { return status == Status::Ok; }
 

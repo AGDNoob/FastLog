@@ -73,6 +73,10 @@ std::filesystem::path native_path(const std::filesystem::path& p);
 // Process setup (Windows: console output in UTF-8).
 void init_console();
 
+// True if standard output is a terminal that understands ANSI color codes
+// (Windows: turns on VT processing for the console).
+bool stdout_supports_color();
+
 // Command line arguments (without the program name) as UTF-8. Windows:
 // from the wide command line, since argv is limited to the ANSI code page.
 std::vector<std::string> utf8_args(int argc, char* argv[]);

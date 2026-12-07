@@ -64,21 +64,26 @@ else()
     message(FATAL_ERROR "Unsupported platform")
 endif()
 
-add_executable(fastlog
-    src/main.cpp
+# Everything except the front ends: analysis engine + platform layer.
+add_library(fastlog_core STATIC
     src/analyzer.cpp
+    src/inspect/matcher.cpp
+    src/inspect/inspector.cpp
+    src/inspect/line_reader.cpp
     ${FASTLOG_PLATFORM_DIR}/file_io.cpp
     ${FASTLOG_PLATFORM_DIR}/dir_scan.cpp
     ${FASTLOG_PLATFORM_DIR}/system.cpp
 )
-
-target_include_directories(fastlog PRIVATE src)
-target_link_libraries(fastlog PRIVATE Threads::Threads)
-
+target_include_directories(fastlog_core PUBLIC src)
+target_link_libraries(fastlog_core PUBLIC Threads::Threads)
 if(WIN32)
     # wininet: update check; shell32: CommandLineToArgvW
-    target_link_libraries(fastlog PRIVATE wininet shell32)
+    target_link_libraries(fastlog_core PUBLIC wininet shell32)
 endif()
+
+# Command line version.
+add_executable(fastlog src/main.cpp src/cli/report.cpp)
+target_link_libraries(fastlog PRIVATE fastlog_core)
 
 # Für cmake install falls jemand das braucht
 install(TARGETS fastlog DESTINATION bin)
@@ -91,9 +96,12 @@ install(TARGETS fastlog DESTINATION bin)
 enable_testing()
 
 add_executable(fastlog_tests tests/test_fastlog.cpp)
-target_include_directories(fastlog_tests PRIVATE src)
-target_link_libraries(fastlog_tests PRIVATE Threads::Threads)
+target_link_libraries(fastlog_tests PRIVATE fastlog_core)
 add_test(NAME kernel_tests COMMAND fastlog_tests)
+
+add_executable(fastlog_inspect_tests tests/test_inspect.cpp)
+target_link_libraries(fastlog_inspect_tests PRIVATE fastlog_core)
+add_test(NAME inspect_tests COMMAND fastlog_inspect_tests)
 
 # CLI-level smoke tests against the real executable. Kept deliberately
 # small and limited to behavior that is stable over time.
@@ -170,3 +178,41 @@ set_tests_properties(cli_latin1_detected PROPERTIES PASS_REGULAR_EXPRESSION "enc
 # in different subdirectories are distinguishable.
 add_test(NAME cli_relative_names COMMAND fastlog "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/flat_dir")
 set_tests_properties(cli_relative_names PROPERTIES PASS_REGULAR_EXPRESSION "file=sub[/\\]nested.txt")
+
+# ---- Log analysis (levels, keywords, search) ----
+set(APP_LOG "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/app.log")
+add_test(NAME cli_default_counts_errors COMMAND fastlog ${APP_LOG})
+set_tests_properties(cli_default_counts_errors PROPERTIES PASS_REGULAR_EXPRESSION "errors=5[\r\n]+warnings=1")
+
+# --errors: ERROR/FATAL lines plus keyword-only lines (Traceback, RuntimeError), with line numbers
+add_test(NAME cli_errors_lines COMMAND fastlog --errors ${APP_LOG})
+set_tests_properties(cli_errors_lines PROPERTIES
+    PASS_REGULAR_EXPRESSION "^4:[^\r\n]*ERROR failed[^\r\n]*[\r\n]+6:[^\r\n]*[\r\n]+7:[^\r\n]*FATAL[^\r\n]*[\r\n]+8:Traceback[^\r\n]*[\r\n]+10:RuntimeError"
+    FAIL_REGULAR_EXPRESSION "INFO|DEBUG|WARN")
+
+add_test(NAME cli_search_count COMMAND fastlog -c -e disk ${APP_LOG})
+set_tests_properties(cli_search_count PROPERTIES PASS_REGULAR_EXPRESSION "^1[\r\n]")
+
+add_test(NAME cli_search_and_level COMMAND fastlog -E -e sqlite -x 10:00:09 ${APP_LOG})
+set_tests_properties(cli_search_and_level PROPERTIES PASS_REGULAR_EXPRESSION "^4:[^\r\n]*[\r\n]+$")
+
+add_test(NAME cli_context COMMAND fastlog -e FATAL -C 1 ${APP_LOG})
+set_tests_properties(cli_context PROPERTIES PASS_REGULAR_EXPRESSION "^6-[^\r\n]*[\r\n]+7:[^\r\n]*[\r\n]+8-Traceback")
+
+# Exit status 1 when nothing matches (grep convention).
+add_test(NAME cli_no_match_exit_1 COMMAND fastlog -e no_such_text ${APP_LOG})
+set_tests_properties(cli_no_match_exit_1 PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli_summary COMMAND fastlog -s ${APP_LOG})
+set_tests_properties(cli_summary PROPERTIES
+    PASS_REGULAR_EXPRESSION "2  ERROR +L4  ERROR failed to open /var/data/db.sqlite: permission denied")
+
+add_test(NAME cli_json COMMAND fastlog --json -W ${APP_LOG})
+set_tests_properties(cli_json PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"errors\":5,\"warnings\":1.*\"matching_lines\":6.*\"line\":3,\"level\":\"warn\"")
+
+add_test(NAME cli_bundled_flags COMMAND fastlog -ic -e DISK ${APP_LOG})
+set_tests_properties(cli_bundled_flags PROPERTIES PASS_REGULAR_EXPRESSION "^1[\r\n]")
+
+add_test(NAME cli_exclude_needs_selection COMMAND fastlog -x foo ${APP_LOG})
+set_tests_properties(cli_exclude_needs_selection PROPERTIES WILL_FAIL TRUE)

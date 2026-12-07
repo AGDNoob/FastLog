@@ -1,102 +1,31 @@
+// FastLog command line version.
+
 #include "analyzer.hpp"
+#include "cli/report.hpp"
+#include "inspect/inspector.hpp"
 #include "platform/platform.hpp"
 #include "pool.hpp"
-#include <iostream>
-#include <iomanip>
-#include <cstdlib>
-#include <cstring>
+
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace fastlog;
 
-constexpr const char* VERSION = "1.0.0";
+constexpr const char* VERSION = "1.1.0";
 constexpr const char* GITHUB_REPO = "AGDNoob/FastLog";
 
-constexpr const char* DELIM_NAMES[] = {"','", "';'", "':'", "'='", "'\\t'", "'|'", "' '"};
-
-std::string format_number(uint64_t num) {
-    if (num == 0) return "0";
-    std::string result = std::to_string(num);
-    int pos = static_cast<int>(result.length()) - 3;
-    while (pos > 0) {
-        result.insert(pos, ",");
-        pos -= 3;
-    }
-    return result;
-}
-
-std::string format_bytes(uint64_t bytes) {
-    constexpr const char* units[] = {"B", "KB", "MB", "GB", "TB"};
-    int idx = 0;
-    double size = static_cast<double>(bytes);
-    while (size >= 1024.0 && idx < 4) { size /= 1024.0; idx++; }
-    
-    char buf[32];
-    if (idx == 0) snprintf(buf, sizeof(buf), "%llu %s", (unsigned long long)bytes, units[0]);
-    else snprintf(buf, sizeof(buf), "%.2f %s", size, units[idx]);
-    return buf;
-}
-
-void print_top_delimiters(const std::array<uint64_t, 7>& counts) {
-    std::array<std::pair<uint64_t, int>, 7> sorted;
-    for (int i = 0; i < 7; i++) sorted[i] = {counts[i], i};
-    std::partial_sort(sorted.begin(), sorted.begin() + 3, sorted.end(),
-        [](const auto& a, const auto& b) { return a.first > b.first; });
-    
-    std::cout << "top_delimiters:";
-    for (int i = 0; i < 3 && sorted[i].first > 0; i++) {
-        std::cout << " " << DELIM_NAMES[sorted[i].second];
-    }
-    std::cout << "\n";
-}
-
-// An unreadable file now carries a real status/reason instead of
-// silently looking like an empty one; report it as an error on stderr
-// instead of printing zeroed-out stats as if the scan had succeeded.
-void print_error(const FileStats& s) {
-    std::cerr << "file=" << s.filename << "\n"
-              << "error=" << s.error_message << "\n";
-}
-
-void print_stats(const FileStats& s) {
-    std::cout << "file=" << s.filename << "\n"
-              << "lines=" << format_number(s.stats.lines) << "\n"
-              << "bytes=" << format_bytes(s.total_bytes) << "\n"
-              << "empty_lines=" << std::fixed << std::setprecision(1) << s.empty_line_percent() << "%\n"
-              << "avg_line_length=" << std::fixed << std::setprecision(1) << s.avg_line_length() << "\n"
-              << "max_line_length=" << format_number(s.stats.max_line_length) << "\n"
-              << "encoding=" << s.encoding_str() << "\n"
-              << "line_ending=" << s.line_ending_str() << "\n";
-    // Malformed sequences inside a file that otherwise claims Unicode
-    // (UTF-8 BOM, UTF-16) are worth flagging; for plain 8-bit files the
-    // encoding line already says "not UTF-8".
-    if (s.stats.invalid_sequences > 0 && (s.has_bom || s.encoding == FileStats::Encoding::UTF16LE ||
-                                          s.encoding == FileStats::Encoding::UTF16BE)) {
-        std::cout << "invalid_sequences=" << format_number(s.stats.invalid_sequences) << "\n";
-    }
-    print_top_delimiters(s.stats.delimiters);
-    std::cout << "ascii_ratio=" << std::fixed << std::setprecision(2) << s.ascii_ratio() << "%\n";
-}
-
-void print_aggregate(const AggregateStats& a) {
-    std::cout << "=== AGGREGATE STATS ===\n"
-              << "files=" << format_number(a.total_files) << "\n"
-              << "total_lines=" << format_number(a.stats.lines) << "\n"
-              << "total_bytes=" << format_bytes(a.total_bytes) << "\n"
-              << "empty_lines=" << std::fixed << std::setprecision(1) << a.empty_line_percent() << "%\n"
-              << "avg_line_length=" << std::fixed << std::setprecision(1) << a.avg_line_length() << "\n"
-              << "max_line_length=" << format_number(a.stats.max_line_length) << "\n";
-    print_top_delimiters(a.stats.delimiters);
-    std::cout << "ascii_ratio=" << std::fixed << std::setprecision(2) << a.ascii_ratio() << "%\n";
-}
+namespace {
 
 void print_version() {
     std::cout << "FastLog v" << VERSION << "\n"
-              << "Ultra High-Performance Text Analyzer\n"
+              << "Ultra High-Performance Log Analyzer\n"
               << "https://github.com/" << GITHUB_REPO << "\n";
 }
 
@@ -116,55 +45,140 @@ void check_update() {
     }
 }
 
-namespace {
-
 void print_usage(std::ostream& os) {
-    os << "FastLog v" << VERSION << " - Ultra High-Performance Text Analyzer\n\n"
+    os << "FastLog v" << VERSION << " - Ultra High-Performance Log Analyzer\n\n"
        << "Usage:\n"
        << "  fastlog [options] <path>...    Analyze files and/or directories\n\n"
-       << "  Directories are scanned recursively for text files; several paths\n"
-       << "  can be given and are reported together with aggregate stats.\n\n"
-       << "Options:\n"
-       << "  --flat           Don't descend into subdirectories\n"
-       << "  -j, --threads N  Use N worker threads (default: all logical cores)\n"
-       << "  --time           Print elapsed time and throughput to stderr\n"
-       << "  -h, --help       Show this help\n"
-       << "  -v, --version    Show version info\n"
-       << "  --update         Check for updates\n"
-       << "  --               Treat all following arguments as paths\n";
-}
-
-std::filesystem::path path_from_utf8(const std::string& s) {
-    return std::filesystem::u8path(s);
+       << "  Directories are scanned recursively for text files. Without options,\n"
+       << "  FastLog prints statistics plus error/warning counts for each file.\n\n"
+       << "What to show:\n"
+       << "  -e, --search TEXT    Lines containing TEXT (repeat for several: any of them)\n"
+       << "  -x, --exclude TEXT   Leave out lines containing TEXT (repeatable)\n"
+       << "  -E, --errors         Error lines: level ERROR/FATAL/CRITICAL/..., or, for lines\n"
+       << "                       without a level, error keywords (exception, failed, ...)\n"
+       << "  -W, --warnings       Warnings and errors\n"
+       << "      --level LEVEL    Lines at LEVEL or worse: trace, debug, info, warn, error, fatal\n"
+       << "      --all            Every line (with -x: every line except those)\n"
+       << "  -s, --summary        Report: lines per level, keyword counts, the most frequent\n"
+       << "                       errors/warnings (grouped), where in the file they are\n\n"
+       << "  -e/--level/--errors combine: \"-E -e disk\" = error lines that mention disk.\n\n"
+       << "Matching:\n"
+       << "  -i, --ignore-case    Ignore case (default: \"smart case\" -- case-insensitive\n"
+       << "                       unless TEXT contains capital letters)\n"
+       << "  -S, --case-sensitive Match case exactly\n"
+       << "  -w, --word           TEXT must be a whole word\n\n"
+       << "Output:\n"
+       << "  -c, --count          Only the number of matching lines per file\n"
+       << "  -l, --files-with-matches  Only the names of files with matching lines\n"
+       << "  -m, --max-count N    At most N matching lines per file\n"
+       << "  -A N, -B N, -C N     N lines of context after / before / around each match\n"
+       << "      --top N          Error groups shown by --summary (default 10)\n"
+       << "      --json           JSON instead of text\n"
+       << "      --color WHEN     auto (default), always, never\n\n"
+       << "General:\n"
+       << "      --flat           Don't descend into subdirectories\n"
+       << "  -j, --threads N      Use N worker threads (default: all logical cores)\n"
+       << "      --time           Print elapsed time and throughput to stderr\n"
+       << "  -h, --help           Show this help\n"
+       << "  -v, --version        Show version info\n"
+       << "      --update         Check for updates\n"
+       << "      --               Treat all following arguments as paths\n\n"
+       << "Exit status: 0 = ok (with a line filter: something matched), 1 = nothing\n"
+       << "matched / a file could not be read, 2 = usage error.\n";
 }
 
 // Upper bound on --threads: without one, `--threads 4000000000` tried to
-// create billions of OS threads (observed >700k before it was killed).
+// create billions of OS threads.
 constexpr long kMaxThreads = 256;
 
-bool parse_threads(const std::string& value, unsigned& out) {
-    char* end = nullptr;
-    long v = std::strtol(value.c_str(), &end, 10);
-    if (value.empty() || *end != '\0' || v <= 0) return false;
-    out = static_cast<unsigned>(std::min(v, kMaxThreads));
+bool parse_count(const std::string& value, uint64_t& out) {
+    if (value.empty() || value.size() > 18) return false;
+    uint64_t v = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+    }
+    out = v;
     return true;
 }
+
+bool parse_threads(const std::string& value, unsigned& out) {
+    uint64_t v = 0;
+    if (value.size() > 18) { // absurdly large: clamp, don't reject
+        for (char c : value) {
+            if (c < '0' || c > '9') return false;
+        }
+        out = kMaxThreads;
+        return true;
+    }
+    if (!parse_count(value, v) || v == 0) return false;
+    out = static_cast<unsigned>(std::min<uint64_t>(v, kMaxThreads));
+    return true;
+}
+
+bool parse_level(std::string v, inspect::Level& out) {
+    for (char& c : v) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    if (v == "trace" || v == "verbose") out = inspect::Level::Trace;
+    else if (v == "debug") out = inspect::Level::Debug;
+    else if (v == "info") out = inspect::Level::Info;
+    else if (v == "warn" || v == "warning") out = inspect::Level::Warning;
+    else if (v == "error" || v == "err") out = inspect::Level::Error;
+    else if (v == "fatal" || v == "critical" || v == "crit") out = inspect::Level::Fatal;
+    else return false;
+    return true;
+}
+
+// Short flags without a value may be bundled: "-iw" = "-i -w".
+constexpr const char* kBundleable = "EWsiSwclhv";
 
 } // anonymous namespace
 
 int main(int argc, char* argv[]) {
-    std::ios::sync_with_stdio(false);
     platform::init_console();
 
-    // ---- Argument parsing: flags anywhere, several paths, "--" ends flags,
-    // unknown flags are an error (they used to be silently ignored,
-    // so a typo like "--flta" quietly did a full recursive scan).
-    const std::vector<std::string> args = platform::utf8_args(argc, argv);
-    bool recursive = true;
-    bool show_time = false;
+    std::vector<std::string> args = platform::utf8_args(argc, argv);
+    // Expand bundled short flags.
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--") break;
+        if (a.size() > 2 && a[0] == '-' && a[1] != '-' &&
+            a.find_first_not_of(kBundleable, 1) == std::string::npos) {
+            std::vector<std::string> split;
+            for (size_t k = 1; k < a.size(); ++k) split.push_back(std::string("-") + a[k]);
+            args.erase(args.begin() + static_cast<long>(i));
+            args.insert(args.begin() + static_cast<long>(i), split.begin(), split.end());
+            i += split.size() - 1;
+        }
+    }
+
+    bool recursive = true, show_time = false, summary = false, count = false, files_only = false;
+    bool json = false, all_lines = false;
+    enum class ColorWhen { Auto, Always, Never } color_when = ColorWhen::Auto;
     unsigned requested_threads = 0; // 0 = hardware_concurrency()
+    uint64_t max_count = UINT64_MAX, top = 10, before = 0, after = 0;
+    inspect::Options qopt;
     std::vector<std::string> paths;
     bool flags_done = false;
+
+    // Value of an option given as "--opt VALUE", "--opt=VALUE" or "-o VALUE".
+    auto value_of = [&](size_t& i, const std::string& name, std::string& out) -> bool {
+        const std::string& a = args[i];
+        if (a.size() > name.size() && a.compare(0, name.size(), name) == 0 && a[name.size()] == '=') {
+            out = a.substr(name.size() + 1);
+            return true;
+        }
+        if (i + 1 >= args.size()) return false;
+        out = args[++i];
+        return true;
+    };
+    auto is_opt = [](const std::string& a, const char* s, const char* l) {
+        if (a == s || (l && a == l)) return true;
+        return l && a.rfind(std::string(l) + "=", 0) == 0;
+    };
+    auto fail = [](const std::string& msg) {
+        std::cerr << "Error: " << msg << " (see --help)\n";
+        return 2;
+    };
 
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -172,6 +186,7 @@ int main(int argc, char* argv[]) {
             paths.push_back(a);
             continue;
         }
+        std::string v;
         if (a == "--") {
             flags_done = true;
         } else if (a == "-h" || a == "--help") {
@@ -187,20 +202,60 @@ int main(int argc, char* argv[]) {
             recursive = false;
         } else if (a == "--time") {
             show_time = true;
-        } else if (a == "--threads" || a == "-j") {
-            if (i + 1 >= args.size() || !parse_threads(args[i + 1], requested_threads)) {
-                std::cerr << "Error: " << a << " expects a positive number\n";
-                return 2;
+        } else if (is_opt(a, "-j", "--threads")) {
+            if (!value_of(i, a[1] == '-' ? "--threads" : "-j", v) || !parse_threads(v, requested_threads)) {
+                return fail(std::string(a[1] == '-' ? "--threads" : "-j") + " expects a positive number");
             }
-            ++i;
-        } else if (a.rfind("--threads=", 0) == 0) {
-            if (!parse_threads(a.substr(10), requested_threads)) {
-                std::cerr << "Error: --threads expects a positive number\n";
-                return 2;
+        } else if (is_opt(a, "-e", "--search")) {
+            if (!value_of(i, "--search", v) || v.empty()) return fail("-e/--search expects a text");
+            qopt.search.push_back(v);
+        } else if (is_opt(a, "-x", "--exclude")) {
+            if (!value_of(i, "--exclude", v) || v.empty()) return fail("-x/--exclude expects a text");
+            qopt.exclude.push_back(v);
+        } else if (a == "-E" || a == "--errors") {
+            qopt.min_level = std::max(qopt.min_level, inspect::Level::Error);
+        } else if (a == "-W" || a == "--warnings") {
+            if (qopt.min_level == inspect::Level::None) qopt.min_level = inspect::Level::Warning;
+        } else if (is_opt(a, "--level", "--level")) {
+            if (!value_of(i, "--level", v) || !parse_level(v, qopt.min_level)) {
+                return fail("--level expects trace, debug, info, warn, error or fatal");
             }
+        } else if (a == "--all") {
+            all_lines = true;
+        } else if (a == "-s" || a == "--summary") {
+            summary = true;
+        } else if (a == "-i" || a == "--ignore-case") {
+            qopt.case_mode = inspect::CaseMode::Insensitive;
+        } else if (a == "-S" || a == "--case-sensitive") {
+            qopt.case_mode = inspect::CaseMode::Sensitive;
+        } else if (a == "-w" || a == "--word") {
+            qopt.whole_word = true;
+        } else if (a == "-c" || a == "--count") {
+            count = true;
+        } else if (a == "-l" || a == "--files-with-matches") {
+            files_only = true;
+        } else if (is_opt(a, "-m", "--max-count")) {
+            if (!value_of(i, "--max-count", v) || !parse_count(v, max_count)) return fail("-m/--max-count expects a number");
+        } else if (a == "-A" || a == "-B" || a == "-C" || a.rfind("--context=", 0) == 0 || a == "--context") {
+            uint64_t n = 0;
+            if (!value_of(i, "--context", v) || !parse_count(v, n) || n > 100000) return fail(a + " expects a number");
+            if (a == "-A") after = n;
+            else if (a == "-B") before = n;
+            else before = after = n;
+        } else if (is_opt(a, "--top", "--top")) {
+            if (!value_of(i, "--top", v) || !parse_count(v, top) || top == 0) return fail("--top expects a positive number");
+        } else if (a == "--json") {
+            json = true;
+        } else if (is_opt(a, "--color", "--color") || a == "--colour") {
+            if (!value_of(i, "--color", v)) return fail("--color expects auto, always or never");
+            if (v == "auto") color_when = ColorWhen::Auto;
+            else if (v == "always") color_when = ColorWhen::Always;
+            else if (v == "never") color_when = ColorWhen::Never;
+            else return fail("--color expects auto, always or never");
+        } else if (a == "--no-color") {
+            color_when = ColorWhen::Never;
         } else {
-            std::cerr << "Error: unknown option '" << a << "' (see --help)\n";
-            return 2;
+            return fail("unknown option '" + a + "'");
         }
     }
 
@@ -209,12 +264,42 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    qopt.all_lines = all_lines;
+    const bool selects = !qopt.search.empty() || qopt.min_level != inspect::Level::None || all_lines;
+    if (!selects && !qopt.exclude.empty()) {
+        return fail("-x/--exclude needs something to select: -e, --errors, --warnings, --level or --all");
+    }
+    if ((count || files_only) && !selects) return fail("-c/-l need -e, --errors, --warnings, --level or --all");
+    if (summary && selects) return fail("--summary can't be combined with -e/--errors/--level; run them separately");
+
+    cli::Config cfg;
+    cfg.mode = count ? cli::Mode::Count
+             : files_only ? cli::Mode::Files
+             : summary ? cli::Mode::Summary
+             : selects ? cli::Mode::Lines
+             : cli::Mode::Stats;
+    cfg.json = json;
+    cfg.max_count = max_count;
+    cfg.before = static_cast<unsigned>(before);
+    cfg.after = static_cast<unsigned>(after);
+    cfg.top = static_cast<size_t>(top);
+    cfg.search = qopt.search;
+    cfg.case_mode = qopt.case_mode;
+    cfg.whole_word = qopt.whole_word;
+    if (color_when == ColorWhen::Always) cfg.color = true;
+    else if (color_when == ColorWhen::Auto) cfg.color = !json && !std::getenv("NO_COLOR") && platform::stdout_supports_color();
+
+    qopt.max_stored = cfg.mode == cli::Mode::Lines ? max_count : 0;
+    qopt.groups = cfg.mode == cli::Mode::Summary;
+    const inspect::Query query(qopt);
+
     unsigned hw_threads = std::thread::hardware_concurrency();
     if (hw_threads == 0) hw_threads = 4;
     ThreadPool pool(requested_threads > 0 ? requested_threads : hw_threads);
 
     const auto t0 = std::chrono::steady_clock::now();
     bool any_failed = false;
+    cli::Out out(stdout);
 
     try {
         // ---- Collect every file to analyze. With one path, names are
@@ -222,8 +307,9 @@ int main(int argc, char* argv[]) {
         // they're prefixed with the path as given, so they stay unique.
         const bool multi = paths.size() > 1;
         std::vector<InputEntry> entries;
+        bool any_directory = false;
         for (const std::string& p : paths) {
-            const std::filesystem::path path = path_from_utf8(p);
+            const std::filesystem::path path = std::filesystem::u8path(p);
             std::error_code ec;
             const auto st = std::filesystem::status(path, ec);
             if (ec || !std::filesystem::exists(st)) {
@@ -232,6 +318,7 @@ int main(int argc, char* argv[]) {
                 continue;
             }
             if (std::filesystem::is_directory(st)) {
+                any_directory = true;
                 std::string prefix;
                 if (multi) {
                     prefix = p;
@@ -258,44 +345,80 @@ int main(int argc, char* argv[]) {
         }
 
         if (entries.empty()) {
-            if (any_failed) return 1;
-            std::cout << "No text files found.\n";
-            return 0;
+            if (any_failed) return selects ? 2 : 1;
+            if (json) out << "{\"version\":\"" << VERSION << "\",\"files\":[],\"total\":{\"files\":0}}\n";
+            else std::cout << "No text files found.\n";
+            return selects ? 1 : 0;
         }
+        cfg.multi_file = entries.size() > 1 || any_directory;
 
-        const auto stats = Analyzer::analyze_files(entries, pool);
+        const auto stats = Analyzer::analyze_files(entries, pool, &query);
 
-        // An unreadable file is reported on stderr and makes the exit
-        // code non-zero, but doesn't hide the other files' results.
+        // An unreadable file is reported on stderr and makes the exit code
+        // non-zero, but doesn't hide the other files' results.
         std::vector<FileStats> ok_stats;
         ok_stats.reserve(stats.size());
-        const bool several = stats.size() > 1;
+        uint64_t selected = 0;
         for (const auto& s : stats) {
             if (s.ok()) {
-                print_stats(s);
-                if (several) std::cout << "\n";
                 ok_stats.push_back(s);
+                selected += s.insights.selected;
             } else {
-                print_error(s);
+                std::cerr << "file=" << s.filename << "\nerror=" << s.error_message << "\n";
                 any_failed = true;
             }
         }
-        if (ok_stats.size() > 1) print_aggregate(Analyzer::aggregate(ok_stats));
-        std::cout.flush();
+
+        if (json) {
+            cli::print_json(out, stats, cfg, VERSION);
+        } else {
+            const bool several = ok_stats.size() > 1;
+            switch (cfg.mode) {
+                case cli::Mode::Stats:
+                    for (const auto& s : ok_stats) {
+                        cli::print_stats(out, s);
+                        if (several) out << "\n";
+                    }
+                    if (several) cli::print_aggregate(out, ok_stats);
+                    break;
+                case cli::Mode::Summary:
+                    for (const auto& s : ok_stats) {
+                        cli::print_summary(out, s, cfg);
+                        if (several) out << "\n";
+                    }
+                    if (several) cli::print_summary_total(out, ok_stats);
+                    break;
+                case cli::Mode::Lines:
+                    for (const auto& s : ok_stats) cli::print_lines(out, s, cfg);
+                    break;
+                case cli::Mode::Count:
+                    for (const auto& s : ok_stats) {
+                        if (cfg.multi_file) out << s.filename << ":";
+                        out << std::to_string(s.insights.selected) << "\n";
+                    }
+                    break;
+                case cli::Mode::Files:
+                    for (const auto& s : ok_stats) {
+                        if (s.insights.selected) out << s.filename << "\n";
+                    }
+                    break;
+            }
+        }
+        out.flush();
 
         if (show_time) {
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             uint64_t bytes = 0;
             for (const auto& s : ok_stats) bytes += s.total_bytes;
-            std::cerr << "elapsed=" << std::fixed << std::setprecision(1) << secs * 1000.0 << " ms, "
-                      << format_bytes(bytes) << " in " << ok_stats.size() << " file(s), "
-                      << std::setprecision(2) << (secs > 0 ? bytes / secs / 1e9 : 0.0) << " GB/s, "
-                      << pool.size() << " threads\n";
+            std::fprintf(stderr, "elapsed=%.1f ms, %s in %zu file(s), %.2f GB/s, %u threads\n", secs * 1000.0,
+                         cli::format_bytes(bytes).c_str(), ok_stats.size(), secs > 0 ? bytes / secs / 1e9 : 0.0,
+                         pool.size());
         }
+        if (selects) return any_failed ? 2 : (selected ? 0 : 1);
     } catch (const std::exception& e) {
+        out.flush();
         std::cerr << "Error: " << e.what() << "\n";
-        return 1;
+        return 2;
     }
     return any_failed ? 1 : 0;
 }
-

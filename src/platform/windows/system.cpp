@@ -25,6 +25,14 @@ void init_console() {
     SetConsoleOutputCP(CP_UTF8);
 }
 
+bool stdout_supports_color() {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false; // redirected
+    if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return true;
+    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0; // fails before Windows 10
+}
+
 std::vector<std::string> utf8_args(int argc, char* argv[]) {
     // argv is in the ANSI code page, which can't represent e.g. CJK folder
     // names on a Western system -- such paths couldn't even be passed in.

@@ -2,12 +2,14 @@
 #include "kernel/chunking.hpp"
 #include "kernel/dispatch.hpp"
 #include "kernel/utf16.hpp"
+#include "inspect/inspector.hpp"
 #include "platform/platform.hpp"
 #include "pool.hpp"
 #include "read_buffer.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <memory>
 
 namespace fastlog {
 
@@ -51,6 +53,9 @@ bool extension_is_known_text(std::string ext) {
 // than it saves. Also the line between "large" and "small" files in
 // analyze_files.
 constexpr uint64_t kSplitThresholdBytes = 4ull * 1024 * 1024;
+
+// Error/warning groups kept per file (most frequent first).
+constexpr size_t kKeepGroups = 500;
 
 // ~4 chunks per thread (slack for uneven chunks), but never below
 // kSplitThresholdBytes per chunk.
@@ -101,43 +106,54 @@ Detected detect_encoding(const unsigned char* p, size_t n) noexcept {
 // [0, prefilled), so the first block isn't read twice. Returns false on a
 // read error (f.error() says which).
 bool scan_byte_range(InputFile& f, uint64_t begin, uint64_t end, char* buf, size_t prefilled,
-                     kernel::ScanResult& r) {
+                     kernel::ScanResult& r, inspect::ChunkInspector* ins) {
     kernel::ScanState st;
     uint64_t off = begin;
     if (prefilled > begin) {
         uint64_t stop = std::min<uint64_t>(prefilled, end);
         kernel::scan(buf + begin, static_cast<size_t>(stop - begin), r, st);
+        if (ins) ins->feed(buf + begin, static_cast<size_t>(stop - begin), begin);
         off = stop;
     }
     while (off < end) {
         size_t want = static_cast<size_t>(std::min<uint64_t>(kReadBlockBytes, end - off));
         size_t got = f.read_at(off, buf, want);
-        if (got) kernel::scan(buf, got, r, st);
+        if (got) {
+            // Same block, still in cache: statistics, then line analysis.
+            kernel::scan(buf, got, r, st);
+            if (ins) ins->feed(buf, got, off);
+        }
         off += got;
         if (got < want) break; // file shrank, or read error
     }
     kernel::finish(r, st);
+    if (ins) ins->finish();
     return f.error() == 0;
 }
 
 bool scan_utf16_range(InputFile& f, uint64_t begin, uint64_t end, bool big_endian, char* buf, size_t prefilled,
-                      kernel::ScanResult& r) {
+                      kernel::ScanResult& r, inspect::ChunkInspector* ins) {
     kernel::utf16::State st;
     uint64_t off = begin;
     auto* ubuf = reinterpret_cast<const unsigned char*>(buf);
     if (prefilled > begin) {
         uint64_t stop = std::min<uint64_t>(prefilled, end);
         kernel::utf16::scan(ubuf + begin, static_cast<size_t>(stop - begin), big_endian, r, st);
+        if (ins) ins->feed_utf16(ubuf + begin, static_cast<size_t>(stop - begin), big_endian, begin);
         off = stop;
     }
     while (off < end) {
         size_t want = static_cast<size_t>(std::min<uint64_t>(kReadBlockBytes, end - off));
         size_t got = f.read_at(off, buf, want);
-        if (got) kernel::utf16::scan(ubuf, got, big_endian, r, st);
+        if (got) {
+            kernel::utf16::scan(ubuf, got, big_endian, r, st);
+            if (ins) ins->feed_utf16(ubuf, got, big_endian, off);
+        }
         off += got;
         if (got < want) break;
     }
     kernel::utf16::finish(r, st);
+    if (ins) ins->finish();
     return f.error() == 0;
 }
 
@@ -157,9 +173,10 @@ bool is_text_file_name(const std::string& filename) {
 // analyze_file
 // ===========================================================================
 
-FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
+FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, const inspect::Query* query) {
     FileStats result;
     result.filename = to_utf8(filepath.filename());
+    result.path_utf8 = to_utf8(filepath);
 
     const fs::path os_path = platform::native_path(filepath);
     InputFile f;
@@ -187,15 +204,23 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
 
     const Detected det = detect_encoding(reinterpret_cast<const unsigned char*>(buf), first);
     result.has_bom = det.bom_len > 0;
+    result.data_start = det.bom_len;
 
     kernel::ScanResult scan;
     bool ok = true;
     std::string error;
+    const uint64_t max_stored = query ? query->options().max_stored : 0;
+    std::vector<inspect::Result> insight_parts;
 
-    if (det.mode != TextMode::Bytes) {
-        ok = scan_utf16_range(f, det.bom_len, size, det.mode == TextMode::Utf16BE, buf, first, scan);
-    } else if (size - det.bom_len < kSplitThresholdBytes || pool.size() <= 1) {
-        ok = scan_byte_range(f, det.bom_len, size, buf, first, scan);
+    if (det.mode != TextMode::Bytes || size - det.bom_len < kSplitThresholdBytes || pool.size() <= 1) {
+        std::unique_ptr<inspect::ChunkInspector> ins;
+        if (query) ins = std::make_unique<inspect::ChunkInspector>(*query, size);
+        if (det.mode != TextMode::Bytes) {
+            ok = scan_utf16_range(f, det.bom_len, size, det.mode == TextMode::Utf16BE, buf, first, scan, ins.get());
+        } else {
+            ok = scan_byte_range(f, det.bom_len, size, buf, first, scan, ins.get());
+        }
+        if (ins) insight_parts.push_back(std::move(ins->result()));
     } else {
         // Large file: split [bom_len, size) into newline-snapped chunks
         // (every chunk holds only complete lines, so per-chunk results
@@ -220,6 +245,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
             kernel::ScanResult r;
             bool ok = true;
             std::string error;
+            inspect::Result insights;
         };
         const size_t n = bounds.size() - 1;
         std::vector<Part> parts(n);
@@ -231,15 +257,22 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool) {
             // Own handle per chunk: a synchronous Windows handle serializes
             // all I/O issued through it, which would defeat the point.
             InputFile cf;
-            if (!cf.open(os_path) || !scan_byte_range(cf, a, b, thread_read_buffer(), 0, parts[i].r)) {
+            std::unique_ptr<inspect::ChunkInspector> ins;
+            if (query) ins = std::make_unique<inspect::ChunkInspector>(*query, size);
+            if (!cf.open(os_path) || !scan_byte_range(cf, a, b, thread_read_buffer(), 0, parts[i].r, ins.get())) {
                 parts[i].ok = false;
                 parts[i].error = cf.describe_error();
             }
+            if (ins) parts[i].insights = std::move(ins->result());
         });
-        for (const auto& p : parts) {
+        for (auto& p : parts) {
             scan.merge(p.r);
             if (!p.ok && ok) { ok = false; error = p.error; }
+            if (query) insight_parts.push_back(std::move(p.insights));
         }
+    }
+    if (query) {
+        result.insights = inspect::ChunkInspector::merge(std::move(insight_parts), max_stored, kKeepGroups);
     }
 
     if (!ok) {
@@ -286,7 +319,8 @@ std::vector<InputEntry> Analyzer::list_directory(const fs::path& dirpath, bool r
 // Many files
 // ===========================================================================
 
-std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool) {
+std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool,
+                                               const inspect::Query* query) {
     // File- and intra-file parallelism are combined WITHOUT nesting one
     // parallel_for inside another (the pre-rewrite per-file std::thread
     // spawn inside a threaded directory scan caused num_threads^2
@@ -307,18 +341,19 @@ std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& fi
     std::sort(large_idx.begin(), large_idx.end(), by_size_desc);
     std::sort(small_idx.begin(), small_idx.end(), by_size_desc);
 
-    for (size_t idx : large_idx) results[idx] = analyze_file(files[idx].path, pool);
+    for (size_t idx : large_idx) results[idx] = analyze_file(files[idx].path, pool, query);
     pool.parallel_for(small_idx.size(), [&](size_t i) {
         size_t idx = small_idx[i];
-        results[idx] = analyze_file(files[idx].path, pool);
+        results[idx] = analyze_file(files[idx].path, pool, query);
     });
 
     for (size_t i = 0; i < files.size(); ++i) results[i].filename = files[i].display;
     return results;
 }
 
-std::vector<FileStats> Analyzer::analyze_directory(const fs::path& dirpath, bool recursive, ThreadPool& pool) {
-    return analyze_files(list_directory(dirpath, recursive), pool);
+std::vector<FileStats> Analyzer::analyze_directory(const fs::path& dirpath, bool recursive, ThreadPool& pool,
+                                                   const inspect::Query* query) {
+    return analyze_files(list_directory(dirpath, recursive), pool, query);
 }
 
 AggregateStats Analyzer::aggregate(const std::vector<FileStats>& file_stats) noexcept {
