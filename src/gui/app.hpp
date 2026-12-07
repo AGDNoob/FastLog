@@ -1,0 +1,158 @@
+#pragma once
+
+// The FastLog window: welcome screen, analysis view (overview sidebar,
+// search/filter bar, timeline, line list, detail pane) and a built-in file
+// browser for systems without a native open dialog.
+
+#include "../inspect/inspector.hpp"
+#include "../inspect/line_reader.hpp"
+#include "../stats.hpp"
+#include "ui.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace fastlog {
+class ThreadPool;
+}
+
+namespace fastlog::gui {
+
+class App {
+public:
+    explicit App(unsigned threads = 0);
+    ~App();
+
+    void attach(Window* w) { win_ = w; }
+    // Opens files/folders (analysis runs in the background).
+    void open(const std::vector<std::string>& paths);
+
+    // Handles `in` and draws one frame. Returns true if the app changed
+    // state and should be drawn again right away.
+    bool frame(Canvas& canvas, const Input& in, int scale_percent);
+    // True while something animates or waits (analysis, search debounce):
+    // the main loop should wake up periodically.
+    bool needs_tick() const;
+    bool busy() const; // analysis queued or running
+    Cursor cursor() const { return ui_.cursor; }
+
+    // For screenshots / tests.
+    void wait_idle();
+    void set_search(const std::string& s);
+    void set_level_filter(int f); // 0 all, 1 warnings+, 2 errors
+    void select_row(int64_t row);
+    void show_browser(const std::string& dir);
+
+private:
+    struct Results {
+        std::vector<std::string> paths;
+        bool directory = false;
+        std::vector<FileStats> files;
+        inspect::Options options;
+        double seconds = 0;
+        uint64_t bytes = 0;
+        std::string error;
+    };
+    struct Job {
+        std::vector<std::string> paths;
+        inspect::Options options;
+    };
+
+    void worker_loop();
+    void request_analysis();
+    inspect::Options current_options() const;
+    void take_results();
+
+    void draw_welcome(const Rect& r);
+    void draw_topbar(const Rect& r);
+    void draw_sidebar(const Rect& r);
+    void draw_toolbar(const Rect& r);
+    void draw_timeline(const Rect& r);
+    void draw_list(const Rect& r);
+    void draw_detail(const Rect& r);
+    void draw_status(const Rect& r);
+    void draw_browser();
+    void handle_keys();
+
+    const FileStats* current_file() const;
+    const std::vector<inspect::Match>* matches() const;
+    const std::string& line_text(uint64_t offset);
+    void ensure_reader();
+    void scroll_to_row(int64_t row);
+    void open_dialog(bool folder);
+    void apply_group(const inspect::Group& g);
+    void apply_keyword(const std::string& kw);
+    void load_browser_dir(const std::string& dir);
+    Color level_color(inspect::Level l) const;
+
+    Ui ui_;
+    Window* win_ = nullptr;
+    Canvas* c_ = nullptr;
+    std::unique_ptr<ThreadPool> pool_;
+    bool dirty_ = false;
+
+    // background analysis
+    std::thread worker_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::unique_ptr<Job> pending_;
+    std::unique_ptr<Results> ready_;
+    std::atomic<bool> running_{false};
+    bool stop_ = false;
+    std::chrono::steady_clock::time_point started_;
+
+    // what is shown
+    std::vector<std::string> paths_;
+    std::unique_ptr<Results> cur_;
+    size_t file_idx_ = 0;
+    TextField search_;
+    std::string requested_search_;
+    std::chrono::steady_clock::time_point search_edited_;
+    bool search_pending_ = false;
+    bool case_sensitive_ = false, whole_word_ = false;
+    int level_filter_ = 0;
+    bool auto_filter_ = false; // filter was chosen by open(), not the user
+
+    double scroll_ = 0;      // first visible row
+    int64_t selected_ = -1;
+    int visible_rows_ = 1;
+    double side_scroll_ = 0;
+    int side_content_h_ = 0;
+    bool want_scroll_to_selection_ = false;
+
+    std::unique_ptr<inspect::LineReader> reader_;
+    std::string reader_path_;
+    std::unordered_map<uint64_t, std::string> text_cache_;
+    std::string empty_;
+
+    // detail pane context of the selected line
+    int64_t detail_row_ = -2;
+    std::vector<std::pair<uint64_t, std::string>> detail_lines_; // line number, text
+    uint64_t detail_line_ = 0;
+
+    // built-in file browser
+    struct BrowserEntry {
+        std::string name;
+        bool dir;
+        uint64_t size;
+    };
+    bool browser_open_ = false;
+    bool browser_folder_mode_ = false;
+    TextField browser_path_;
+    std::string browser_dir_;
+    std::vector<BrowserEntry> browser_entries_;
+    std::string browser_error_;
+    int browser_sel_ = -1;
+    double browser_scroll_ = 0;
+
+    std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now();
+};
+
+} // namespace fastlog::gui

@@ -51,6 +51,15 @@ if(MINGW)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
 endif()
 
+# Linux release builds: one binary for every distribution. Both front ends
+# need nothing beyond the kernel and (GUI) an X server, so everything --
+# libc included -- can be linked in; such a binary runs on any x86-64 (or,
+# built there, ARM64) Linux regardless of its glibc version.
+option(FASTLOG_STATIC "Link the executables fully statically" OFF)
+if(FASTLOG_STATIC AND NOT MINGW)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static")
+endif()
+
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
@@ -85,8 +94,34 @@ endif()
 add_executable(fastlog src/main.cpp src/cli/report.cpp)
 target_link_libraries(fastlog PRIVATE fastlog_core)
 
+# Graphical version: own software renderer + the OS's window, nothing else
+# (Windows: user32/gdi32; Linux: X11 wire protocol over a socket, no libX11).
+# Fonts are compiled in (src/gui/font_data.inc, made by tools/fontgen.cpp).
+add_library(fastlog_gui STATIC
+    src/gui/canvas.cpp
+    src/gui/ui.cpp
+    src/gui/app.cpp
+    ${FASTLOG_PLATFORM_DIR}/window.cpp
+)
+target_link_libraries(fastlog_gui PUBLIC fastlog_core)
+if(WIN32)
+    target_link_libraries(fastlog_gui PUBLIC ole32 uuid gdi32 user32)
+    add_executable(fastlog-gui WIN32 src/gui/main_gui.cpp assets/fastlog.rc)
+    if(MINGW)
+        target_link_options(fastlog-gui PRIVATE -municode) # wWinMain
+    endif()
+else()
+    add_executable(fastlog-gui src/gui/main_gui.cpp)
+endif()
+target_link_libraries(fastlog-gui PRIVATE fastlog_gui)
+
 # Für cmake install falls jemand das braucht
-install(TARGETS fastlog DESTINATION bin)
+install(TARGETS fastlog fastlog-gui DESTINATION bin)
+if(UNIX AND NOT APPLE)
+    # menu entry + icon for the GUI
+    install(FILES assets/fastlog.desktop DESTINATION share/applications)
+    install(FILES assets/fastlog.png DESTINATION share/icons/hicolor/256x256/apps)
+endif()
 
 # ============================================================================
 # Tests -- a single self-contained executable, no test
@@ -216,3 +251,11 @@ set_tests_properties(cli_bundled_flags PROPERTIES PASS_REGULAR_EXPRESSION "^1[\r
 
 add_test(NAME cli_exclude_needs_selection COMMAND fastlog -x foo ${APP_LOG})
 set_tests_properties(cli_exclude_needs_selection PROPERTIES WILL_FAIL TRUE)
+
+# GUI: renders the analysis view of app.log offscreen (no display needed) --
+# exercises the renderer, fonts, layout and the background analysis.
+add_test(NAME gui_offscreen_render
+         COMMAND fastlog-gui --screenshot ${CMAKE_CURRENT_BINARY_DIR}/gui_smoke.png --size 1000x700 --select 3 ${APP_LOG})
+add_test(NAME gui_offscreen_render_hidpi
+         COMMAND fastlog-gui --screenshot ${CMAKE_CURRENT_BINARY_DIR}/gui_smoke_200.png --size 2000x1400 --scale 200
+                 --search denied ${APP_LOG})

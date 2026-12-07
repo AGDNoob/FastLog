@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FastLog
+GenericName=Log Analyzer
+Comment=Find errors, warnings and anything else in log files
+Exec=fastlog-gui %F
+Icon=fastlog
+Terminal=false
+Categories=Utility;Development;System;Monitor;
+MimeType=text/plain;text/x-log;
+Keywords=log;logs;error;grep;search;
