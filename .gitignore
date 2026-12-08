@@ -2,14 +2,15 @@
 build/
 build_linux/
 
-# Installer output
+# Installer script and output (not part of the repository for now)
+installer/
 dist/
 
-# Editor settings
-.vscode/
-
-# Test files
+# Tests, test data and benchmark logs (kept locally)
+tests/
 *.log
+*.log.gz
 
-# clangd index cache
+# Editor settings and caches
+.vscode/
 .cache/

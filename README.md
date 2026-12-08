@@ -30,6 +30,8 @@ $ fastlog --errors server.log
 - [Performance and test hardware](#performance-and-test-hardware)
 - [How it works](#how-it-works)
 - [Source files](#source-files)
+- [What's planned](#whats-planned)
+- [Known problems](#known-problems)
 
 ## The programs
 
@@ -37,7 +39,7 @@ $ fastlog --errors server.log
 | ---- | ---------- |
 | `fastlog` / `fastlog.exe` | Command line program. Statistics, filtering, search, summaries, JSON, following a growing log. Everything below under "Command line". |
 | `fastlog-gui` / `fastlog-gui.exe` | The window. Same analysis, shown as an overview with a filterable line list, timeline, bookmarks and export. |
-| `FastLog_Setup_v<version>_Windows.exe` | Windows installer (NSIS). Installs both programs to `C:\Program Files\FastLog`, adds that folder to the system `PATH`, and creates Start menu entries: "FastLog" (the window), "FastLog (command line)" (a console with `fastlog --help`), "Check for Updates" (`fastlog --update`) and "Uninstall". |
+| `FastLog_Setup_v<version>_Windows.exe` | Windows installer (on the release page). Installs both programs to `C:\Program Files\FastLog`, adds that folder to the system `PATH`, and creates Start menu entries: "FastLog" (the window), "FastLog (command line)" (a console with `fastlog --help`), "Check for Updates" (`fastlog --update`) and "Uninstall". |
 | `install-linux.sh` | Linux install script. Downloads the command line binary from the latest GitHub release to `/usr/local/bin/fastlog` (needs `sudo` and curl or wget). It does not install the window. |
 
 The command line program and the window share the analysis code (`src/analyzer.cpp`,
@@ -66,7 +68,6 @@ curl -fsSL https://raw.githubusercontent.com/AGDNoob/FastLog/main/install-linux.
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build
 ```
 
 | CMake option | Effect |
@@ -687,31 +688,73 @@ src/
     ├── arch.hpp        x86 or other architectures
     └── dispatch.hpp    CPU detection, kernel selection
 assets/                 icon, Windows resources, Linux .desktop file
-installer/              NSIS script for the Windows installer
 tools/fontgen.cpp       makes src/gui/font_data.inc from the DejaVu fonts
-tests/                  kernel, matcher, analysis, regex, timestamp, gzip, format,
-                        damaged-input, live-mode and CLI tests
 ```
 
-The tests (`ctest --test-dir build`) compare the SIMD kernels with the scalar version on
-random and hand-written input, the regex engine with `std::regex` on the same patterns,
-the gzip reader with files made by gzip at different settings, and run the `fastlog`
-binary itself with the options above. Further:
+### How it is tested
 
-- `test_formats.cpp`: level, continuation and timestamp of 113 lines in 26 log formats
-  (JSON, logfmt, syslog, Apache/nginx, Java, Python, Go, klog, Rails, .NET, Serilog, PHP,
-  PostgreSQL, MySQL, logcat, IIS, Docker, systemd, Windows, color codes, ...).
-- `test_robust.cpp`: 115 damaged inputs (random binary, NUL bytes, broken UTF-8 and
-  UTF-16, a 20 MB line without a line break, only CRs, broken JSON and timestamps,
-  truncated and bit-flipped gzip, logs with random corruption). Each is analyzed with
-  several queries on 1 and 4 threads (the results must be equal and consistent, stored
-  lines must read back), and opened, filtered and drawn in the window.
-- `test_gui_live.cpp`: live mode of the window: a log grows in many ways (partial lines,
-  stack traces across writes, CRLF split between writes, a big write, UTF-16, rotation,
-  replacement, folders); after every step what is shown must equal a fresh analysis.
+The test suite is kept outside this repository; `CMakeLists.txt` includes it when a
+`tests/tests.cmake` is present. Before a release it is run on Windows, on Linux and in a
+build with AddressSanitizer and UndefinedBehaviorSanitizer (including leak checks). It
+covers:
 
-All tests also pass in a build with AddressSanitizer and UndefinedBehaviorSanitizer
-(including leak checks).
+- the SIMD kernels against the scalar version on random and hand-written input, the regex
+  engine against `std::regex`, the gzip reader against files made by gzip at different
+  settings, and the `fastlog` binary itself with the options above;
+- level, continuation and timestamp of 113 lines in 26 log formats (JSON, logfmt, syslog,
+  Apache/nginx, Java, Python, Go, klog, Rails, .NET, Serilog, PHP, PostgreSQL, MySQL,
+  logcat, IIS, Docker, systemd, Windows, color codes, ...);
+- 115 damaged inputs (random binary, NUL bytes, broken UTF-8 and UTF-16, a 20 MB line
+  without a line break, only CRs, broken JSON and timestamps, truncated and bit-flipped
+  gzip, logs with random corruption), each analyzed with several queries on 1 and 4
+  threads and opened, filtered and drawn in the window;
+- the live mode of the window: a log grows in many ways (partial lines, stack traces
+  across writes, CRLF split between writes, a big write, UTF-16, rotation, replacement,
+  folders); after every step what is shown must equal a fresh analysis.
+
+## What's planned
+
+Ideas for the next versions, not promises and in no fixed order:
+
+- **Faster regex output.** Counting with `-r` is already faster than ripgrep on a single
+  large file (FastLog uses all cores for one file). Printing many matching lines, `-o`
+  and colored highlights are slower: the lines are formatted on one thread after the
+  analysis, and `-o` tries every start position. Plan: format the output in the worker
+  threads, find match boundaries in linear time, and pick the rarest literal of a
+  pattern for the prefilter (for `(POST|PUT|DELETE) /api` the three words instead of
+  ` /api`).
+- **AND search in the window.** The search field takes one text or one regex today. Plan:
+  several words are all required (`timeout db`), quotes for a phrase
+  (`"connection refused"`), `-word` to leave lines out, `a | b` for either, and field
+  conditions like `status>=500`, shown as small chips under the field.
+- **Window:** a detail panel for the selected line (fields of JSON and key=value lines,
+  the whole stack trace, context lines), error markers in the scroll bar, the error
+  groups as a side list, and selecting a time range directly in the timeline.
+- **Several machines.** Search logs on other machines over SSH
+  (`fastlog -E server1:/var/log/app server2:/var/log/app --merge`): FastLog runs on the
+  remote machine and only the matching lines come back. Later possibly a small read-only
+  agent (`fastlog serve`) for the window.
+- **A new, signed Windows installer**, so that Windows SmartScreen no longer warns
+  about it.
+- More log formats (see below).
+
+## Known problems
+
+- **SmartScreen warning on Windows.** The installer and the `.exe` files are not
+  code-signed yet, so Windows SmartScreen may warn when they are started for the first
+  time ("More info" → "Run anyway").
+- **Regex output is slower than ripgrep** when very many lines match, with `-o` and with
+  colored highlights (see "What's planned"). Counting (`-c`) and lines with few matches
+  are not affected.
+- **`--follow` and copytruncate rotation:** lines written between the last read and the
+  truncation can be missed (up to about 0.25 s of log). This is inherent to copytruncate;
+  rotation by renaming loses nothing.
+- **Formats not recognized yet:** Go panic traces that follow a blank line, logback times
+  without a date, the IIS status column via `#Fields`, and the PostgreSQL levels `LOG`
+  and `DETAIL`.
+- **Regex limits:** no backreferences or lookaround, and case-insensitive matching folds
+  ASCII letters only.
+- **Platforms:** no macOS build. On Linux the window needs X11 or XWayland.
 
 ## Requirements
 
