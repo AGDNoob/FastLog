@@ -166,9 +166,19 @@ fastlog --baseline known.txt today.log      ... and mark the ones that are new
 | `-f`, `--follow` | Print the last selected lines, then new ones as they are written, until Ctrl+C. Without a filter: every line. Works with several files at once. |
 | `--tail N` | How many lines to print first (default 10). |
 
-FastLog checks the files four times a second. If a file gets shorter or its first bytes
-change (log rotation: the old file was moved away and a new one started), it starts
-reading the new file from the beginning and says so on stderr. `--follow` cannot be
+FastLog checks the files four times a second and keeps them open. Log rotation:
+
+- The file is renamed and a new one started under the old name (logrotate's default,
+  most logging libraries): FastLog first reads the renamed file to its end, then follows
+  the new one from the beginning. No line is lost.
+- The file is truncated in place (logrotate's `copytruncate`): FastLog starts again at
+  the beginning. Lines written in the last quarter second before the truncation, which
+  it had not read yet, are not printed (they are in the copy). `tail -F` has the same
+  limit.
+
+Both are reported on stderr. In a 5 minute test with 5,000 lines a second and a
+rotation every 50 seconds, memory stayed at 24 MB and the CPU time was under 1 s.
+`--follow` cannot be
 combined with `-c`, `-l`, `--summary`, `--json` or `--merge`, and does not take `.gz`
 files.
 
@@ -216,7 +226,22 @@ In folder mode, files are named by their path relative to the folder, so `a/app.
    `PANIC`, `EMERG`, `ALERT`, `WARN`, `WARNING`, `INFO`, `NOTICE`, `DEBUG`, `TRACE`,
    `VERBOSE`, in any case, as a word of its own and in a position where log formats put
    it: after a timestamp, in brackets, as `level=error` or as `"level":"error"`. The word
-   "error" in the middle of a sentence is not taken as the level.
+   "error" in the middle of a sentence is not taken as the level. Terminal color codes
+   around the level (`\x1b[31mERROR\x1b[0m`) do not matter.
+   Formats that write the level differently:
+
+   | Format | Example | Level |
+   | ------ | ------- | ----- |
+   | glog / klog (Kubernetes) | `E1207 10:15:30.123456 1 main.go:12] ...` | first letter: I, W, E, F |
+   | Android logcat | `12-07 10:15:30.123  1234  1234 E Tag: ...` | letter after the thread id: V, D, I, W, E, F |
+   | syslog priority | `<11>Dec  7 10:15:30 host app: ...` | severity = priority % 8; for notice, info and debug the keywords of the message still decide |
+   | access log (Apache, nginx) | `"GET / HTTP/1.1" 500 12` | status 5xx error, 4xx warning, otherwise info |
+   | JSON with numeric levels (pino, bunyan) | `{"level":50,...}` | 60 fatal, 50 error, 40 warn, 30 info, 20 debug, 10 trace |
+   | Serilog, MySQL | `[10:15:30 ERR]`, `[Note]` | `ERR` `WRN` `INF` `DBG` `FTL` `VRB` `TRC` `CRT`, `Note` |
+   | .NET console | `fail: Microsoft.AspNetCore[1]` | `fail`, `dbug`, `trce` (plus `crit`, `warn`, `info` as above) |
+
+   The letters of glog and logcat take precedence over level words later in the line; the
+   other forms only count for lines without a level word.
 2. **Lines without a level** (stack traces, output of other programs) are classified by
    keywords. Error keywords: exception, traceback, fail(ed), fatal, panic, segfault,
    core dumped, denied, refused, abort, crash, corrupt, out of memory, unreachable,
@@ -268,7 +293,11 @@ address or a JSON key does not matter:
 | ISO 8601 / RFC 3339 | `2026-12-07T10:15:30.123Z`, `2026-12-07 10:15:30,123 +0100` |
 | with slashes | `2026/12/07 10:15:30` |
 | Apache / nginx | `07/Dec/2026:10:15:30 +0100` |
+| PHP, Tomcat | `07-Dec-2026 10:15:30` |
+| RFC 2822 | `Mon, 07 Dec 2026 10:15:30 GMT` |
 | syslog (no year) | `Dec  7 10:15:30` |
+| ctime, Apache error log | `Mon Dec 07 10:15:30.123456 2026` |
+| Android logcat (no year) | `12-07 10:15:30.123` (only at the start of the line) |
 | German date | `07.12.2026 10:15:30` |
 | HDFS | `081109 203615` (yyMMdd HHmmss) |
 | glog (no year) | `I1207 10:15:30.123456` |
@@ -276,7 +305,9 @@ address or a JSON key does not matter:
 
 Time zones are not converted: a time is taken as written. Lines of one log therefore
 compare correctly, and `--since`/`--until` are in the same clock as the log. Formats
-without a year get the current year.
+without a year get the current year. A color code in front of the time is skipped.
+A time without a date (logback's default `10:15:30.123`) is not taken: such lines have no
+timestamp for the timeline and `--since`/`--until`.
 
 Values for `--since` and `--until`:
 
@@ -375,9 +406,18 @@ window).
 - **Export** (button at the top or Ctrl+S): writes the lines currently shown (after
   search and filter) to `<logname>.fastlog-<date>-<time>.txt` next to the log, or into the
   current folder if the log's folder is not writable. The status bar says where.
-- **Live** (button at the top): checks once a second whether an opened file has changed
-  size and analyzes it again. The selection and scroll position stay; if the list was
-  scrolled to the end, it stays at the end, so new lines appear as they are written.
+- **Live** (button at the top): checks once a second whether an opened file has grown.
+  Only the part that was added is analyzed and joined to what is shown, so an update
+  costs as much as the new lines, not the whole file: with the 1.6 GB HDFS log open, 1 MB
+  of new lines is shown after about 9 ms and 10 MB after about 15 ms, while analyzing the
+  whole file again takes about 330 ms, and longer the bigger the file. A stack trace
+  that continues across two writes is joined correctly. A file that shrank or got
+  different first bytes (log rotation) and `.gz` files are analyzed again from the
+  start. While live is on, a last line without a line break is left out until it is
+  complete; turning live off shows it. The selection and scroll position stay; if the
+  list was scrolled to the end, it stays at the end, so new lines appear as they are
+  written. In a 5 minute test with 5,000 new lines a second and log rotation, the
+  window's memory stayed between 14 and 22 MB.
 
 Keys:
 
@@ -406,7 +446,10 @@ program speaks the X11 protocol over the socket itself (`src/platform/linux/wind
 including clipboard and drag and drop), which is what makes a fully static Linux binary
 possible. The analysis runs on background threads, so the window stays responsive while
 a large file is read. File sizes on Windows: about 2.5 MB for `fastlog-gui.exe` and
-1.8 MB for `fastlog.exe`. With a 27 MB log open the window uses about 30 MB of RAM.
+1.8 MB for `fastlog.exe`. With a 27 MB log open the window uses about 30 MB of RAM. The
+list keeps at most 2 million lines per file (as line number and position, 32 bytes each;
+the text is read from the file when it is shown). With the 1.5 GB HDFS log (below) the
+window needs about 57 MB on "Warnings +" and about 185 MB on "All lines" (Linux, peak).
 
 ## Checking for updates
 
@@ -510,7 +553,11 @@ Windows, about 35 GB/s on Linux (mmap there: about 14 GB/s).
 Statistics, level detection, keyword counts, timestamps and the search all happen in
 one pass over each 1 MB block, on all cores. Selected lines are stored only as line
 number, byte offset and a few flags; their text is read from the file again when it is
-printed. `--errors` on a 10 GB log therefore needs memory only for what is printed.
+printed. The command line prints selected lines while the rest of the file is still
+being analyzed: chunks are handed over in file order as soon as the ones before them
+are done, and only a few chunks may run ahead of that. Printing all 11 million lines of
+the 1.5 GB HDFS log therefore needs under 100 MB of RAM (before: 880 to 960 MB), and
+statistics or counting need about 17 MB, whatever the size of the file.
 
 Large files (over 4 MB) are split into chunks whose boundaries are moved to the next
 `\n`, so every chunk holds whole lines and the results of the chunks can be added up
@@ -642,13 +689,29 @@ src/
 assets/                 icon, Windows resources, Linux .desktop file
 installer/              NSIS script for the Windows installer
 tools/fontgen.cpp       makes src/gui/font_data.inc from the DejaVu fonts
-tests/                  kernel, matcher, analysis, regex, timestamp, gzip and CLI tests
+tests/                  kernel, matcher, analysis, regex, timestamp, gzip, format,
+                        damaged-input, live-mode and CLI tests
 ```
 
 The tests (`ctest --test-dir build`) compare the SIMD kernels with the scalar version on
 random and hand-written input, the regex engine with `std::regex` on the same patterns,
 the gzip reader with files made by gzip at different settings, and run the `fastlog`
-binary itself with the options above.
+binary itself with the options above. Further:
+
+- `test_formats.cpp`: level, continuation and timestamp of 113 lines in 26 log formats
+  (JSON, logfmt, syslog, Apache/nginx, Java, Python, Go, klog, Rails, .NET, Serilog, PHP,
+  PostgreSQL, MySQL, logcat, IIS, Docker, systemd, Windows, color codes, ...).
+- `test_robust.cpp`: 115 damaged inputs (random binary, NUL bytes, broken UTF-8 and
+  UTF-16, a 20 MB line without a line break, only CRs, broken JSON and timestamps,
+  truncated and bit-flipped gzip, logs with random corruption). Each is analyzed with
+  several queries on 1 and 4 threads (the results must be equal and consistent, stored
+  lines must read back), and opened, filtered and drawn in the window.
+- `test_gui_live.cpp`: live mode of the window: a log grows in many ways (partial lines,
+  stack traces across writes, CRLF split between writes, a big write, UTF-16, rotation,
+  replacement, folders); after every step what is shown must equal a fresh analysis.
+
+All tests also pass in a build with AddressSanitizer and UndefinedBehaviorSanitizer
+(including leak checks).
 
 ## Requirements
 

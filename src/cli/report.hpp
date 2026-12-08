@@ -4,10 +4,12 @@
 // (with context), the --summary report, and JSON.
 
 #include "../inspect/inspector.hpp"
+#include "../inspect/line_reader.hpp"
 #include "../stats.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -70,6 +72,34 @@ std::string format_bytes(uint64_t bytes);
 void print_stats(Out& out, const FileStats& s);
 void print_aggregate(Out& out, const std::vector<FileStats>& ok_files);
 void print_lines(Out& out, const FileStats& s, const Config& cfg);
+
+// Prints the selected lines of one file as the analysis finds them (it
+// hands them over in file order, see AnalyzeOptions::sink), so they need
+// not be kept in memory: the same output as print_lines.
+class LinePrinter : public inspect::MatchSink {
+public:
+    LinePrinter(Out& out, const Config& cfg, std::string filename);
+    ~LinePrinter() override;
+    void begin(const std::string& path_utf8, uint64_t data_start, int utf16) override;
+    void open(const std::string& path_utf8, inspect::SourceEncoding enc, uint64_t data_start);
+    void match(const inspect::Match& m) override;
+    // After the last match (prints its context lines).
+    void finish();
+
+private:
+    void print_pending(uint64_t next_line);
+
+    Out& out_;
+    const Config& cfg_;
+    std::string filename_;
+    std::unique_ptr<inspect::LineReader> rd_;
+    std::unique_ptr<inspect::Highlighter> hl_;
+    bool failed_ = false;
+    bool have_pending_ = false;
+    inspect::Match pending_;
+    uint64_t last_printed_ = 0; // line number; 0 = nothing yet
+    uint64_t count_ = 0;
+};
 // Matching lines of several files as one list, ordered by timestamp.
 void print_merged(Out& out, const std::vector<FileStats>& files, const Config& cfg);
 void print_summary(Out& out, const FileStats& s, const Config& cfg);

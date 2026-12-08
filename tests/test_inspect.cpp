@@ -238,7 +238,7 @@ bool same_result(const Result& a, const Result& b) {
     if (a.lines != b.lines || a.level_lines != b.level_lines || a.keyword_lines != b.keyword_lines ||
         a.selected != b.selected || a.lines_with_level_field != b.lines_with_level_field ||
         a.matches.size() != b.matches.size() || a.groups.size() != b.groups.size() ||
-        a.hist_errors != b.hist_errors || a.hist_warnings != b.hist_warnings) {
+        a.pos_errors != b.pos_errors || a.pos_warnings != b.pos_warnings || a.pos_unit != b.pos_unit) {
         return false;
     }
     for (size_t i = 0; i < a.matches.size(); ++i) {

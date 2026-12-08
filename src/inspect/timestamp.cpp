@@ -104,20 +104,33 @@ int64_t iso(const char* p, size_t n, size_t i) noexcept {
     return make(y, mo, d, h, mi, s, ms);
 }
 
-// 07/Dec/2026:10:15:30
+// 07/Dec/2026:10:15:30 (Apache), 07-Dec-2026 10:15:30 (PHP, Tomcat),
+// 07 Dec 2026 10:15:30 (RFC 2822)
 int64_t apache(const char* p, size_t n, size_t i) noexcept {
     int d, y, h, mi, s, ms;
-    if (!num12(p, n, i, d) || i >= n || p[i] != '/') return kNoTime;
-    ++i;
+    if (!num12(p, n, i, d) || i >= n || (p[i] != '/' && p[i] != '-' && p[i] != ' ')) return kNoTime;
+    const char sep = p[i++];
     const int mo = month_of(p, n, i);
     if (!mo) return kNoTime;
     i += 3;
-    if (i >= n || p[i] != '/') return kNoTime;
+    if (i >= n || p[i] != sep) return kNoTime;
     ++i;
-    if (!num(p, n, i, 4, y) || i >= n || p[i] != ':') return kNoTime;
+    if (!num(p, n, i, 4, y) || i >= n || (p[i] != ':' && p[i] != ' ')) return kNoTime;
     ++i;
     if (!clock(p, n, i, h, mi, s, ms, true) || !valid(y, mo, d, h, mi, s)) return kNoTime;
     return make(y, mo, d, h, mi, s, ms);
+}
+
+// 12-07 10:15:30.123 (Android logcat; only at the start of a line)
+int64_t month_day(const char* p, size_t n, int year) noexcept {
+    size_t i = 0;
+    int mo, d, h, mi, s, ms;
+    if (!num(p, n, i, 2, mo) || i >= n || p[i] != '-') return kNoTime;
+    ++i;
+    if (!num(p, n, i, 2, d) || i >= n || p[i] != ' ') return kNoTime;
+    ++i;
+    if (!clock(p, n, i, h, mi, s, ms, true) || !valid(year, mo, d, h, mi, s)) return kNoTime;
+    return make(year, mo, d, h, mi, s, ms);
 }
 
 // 07.12.2026 10:15[:30]
@@ -160,7 +173,12 @@ int64_t syslog(const char* p, size_t n, size_t i, int year) noexcept {
     int d, h, mi, s, ms;
     if (!num12(p, n, i, d) || i >= n || p[i] != ' ') return kNoTime;
     ++i;
-    if (!clock(p, n, i, h, mi, s, ms, true) || !valid(year, mo, d, h, mi, s)) return kNoTime;
+    if (!clock(p, n, i, h, mi, s, ms, true)) return kNoTime;
+    // "Wed May 01 10:00:00 2024" (ctime, Apache error log): the year follows.
+    int y;
+    size_t j = i + 1;
+    if (i < n && p[i] == ' ' && num(p, n, j, 4, y) && end_ok(p, n, j) && y >= 1970) year = y;
+    if (!valid(year, mo, d, h, mi, s)) return kNoTime;
     return make(year, mo, d, h, mi, s, ms);
 }
 
@@ -211,11 +229,25 @@ int64_t parse_line_time(const char* p, size_t n, int default_year) noexcept {
         const int64_t t = glog(p, n, default_year);
         if (t != kNoTime) return t;
     }
+    if (n > 13 && dig(p[0]) && p[2] == '-' && p[5] == ' ') {
+        const int64_t t = month_day(p, n, default_year);
+        if (t != kNoTime) return t;
+    }
     const size_t lim = n < 64 ? n : 64;
     int tries = 0;
     for (size_t i = 0; i < lim && tries < 6; ++i) {
         const char c = p[i];
-        const bool boundary = i == 0 || !(dig(p[i - 1]) || ((p[i - 1] | 0x20) >= 'a' && (p[i - 1] | 0x20) <= 'z'));
+        bool boundary = i == 0 || !(dig(p[i - 1]) || ((p[i - 1] | 0x20) >= 'a' && (p[i - 1] | 0x20) <= 'z'));
+        if (!boundary && p[i - 1] == 'm') {
+            // right after a color code: "\x1b[2m2026-12-07 ..."
+            for (size_t k = i - 1; k > 0 && i - k < 8; --k) {
+                if (p[k - 1] == '\x1b' && p[k] == '[') {
+                    boundary = true;
+                    break;
+                }
+                if (!dig(p[k - 1]) && p[k - 1] != ';' && p[k - 1] != '[') break;
+            }
+        }
         if (!boundary) continue;
         if (dig(c)) {
             ++tries;

@@ -13,6 +13,7 @@
 #include "result.hpp"
 #include "timestamp.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -80,7 +81,10 @@ public:
     bool needs_times() const noexcept { return needs_times_; }
 
     // Literal tags: kind in the top byte, index below.
-    enum Kind : uint32_t { kLevelWord = 0, kKeyword = 1, kSearch = 2, kExclude = 3, kRegexReq = 4, kAllOf = 5, kFieldKey = 6 };
+    enum Kind : uint32_t {
+        kLevelWord = 0, kKeyword = 1, kSearch = 2, kExclude = 3, kRegexReq = 4, kAllOf = 5, kFieldKey = 6,
+        kShape = 7 // text that marks where a format keeps its level (kShapeLiterals in inspector.cpp)
+    };
     static Kind kind_of(uint32_t tag) noexcept { return static_cast<Kind>(tag >> 24); }
     static uint32_t index_of(uint32_t tag) noexcept { return tag & 0xFFFFFF; }
 
@@ -107,16 +111,6 @@ private:
     const Query& q_;
     std::vector<std::unique_ptr<RegexSearcher>> res_;
     std::vector<Hit> hits_;
-};
-
-// State carried from one line to the next: the entry (head line plus its
-// continuation lines) the current line may belong to.
-struct EntryState {
-    bool open = false;
-    bool has_time = false; // the head line starts with a timestamp
-    Level level = Level::None;
-    int64_t time = kNoTime;     // the head line's time (if computed)
-    int64_t last_time = kNoTime; // last timestamp seen in any line
 };
 
 // Inspects one contiguous range of a file. Feed it the range's bytes in
@@ -146,6 +140,14 @@ public:
     Result& result() noexcept { return r_; }
     uint64_t lines() const noexcept { return r_.lines; }
 
+    // Selected lines go to `sink` (in order, with their final line numbers
+    // if this range starts at the beginning of the file) instead of into
+    // result().matches.
+    void set_sink(MatchSink* sink) noexcept { sink_ = sink; }
+    // Once `*stop` is true, no more matches are stored (the lines before
+    // this range already hold as many as are kept). Counting goes on.
+    void set_stop(const std::atomic<bool>* stop) noexcept { stop_ = stop; }
+
     // Combines the results of consecutive ranges of one file (in file
     // order): rebases line numbers, keeps the first `max_stored` matches,
     // merges groups and keeps the `keep_groups` largest.
@@ -160,6 +162,7 @@ private:
                      const Hit* hits, size_t nhits, uint32_t hit_base);
     void standalone_line(const char* p, size_t len, uint64_t file_off, uint64_t full_len);
     bool text_selected(const char* p, size_t len, const Hit* hits, size_t nhits, uint32_t hit_base, bool* excluded);
+    bool wants_store() const noexcept;
     void store(uint64_t line, uint64_t file_off, uint64_t full_len, Level level, uint8_t flags, int64_t time);
     void add_group(const char* p, size_t len, size_t from, Level level, uint64_t file_off);
     void count_time(int64_t t, Level level);
@@ -170,6 +173,9 @@ private:
     uint64_t file_size_;
     int year_;
     Result r_;
+    MatchSink* sink_ = nullptr;
+    const std::atomic<bool>* stop_ = nullptr;
+    uint64_t sunk_ = 0; // matches given to sink_
     std::vector<Hit> hits_, line_hits_;
     std::vector<std::unique_ptr<RegexSearcher>> res_;
     EntryState entry_;
@@ -186,6 +192,40 @@ private:
 
     std::unordered_map<uint64_t, uint32_t> group_index_;
     std::unordered_map<int64_t, uint32_t> time_index_; // time bucket -> index into r_.time_counts
+};
+
+// Adds up the results of consecutive ranges of one file, in file order,
+// one at a time: the analyzer hands over each chunk as soon as the chunks
+// before it are done, so finished chunks don't pile up in memory. Also
+// continues a finished result with the lines appended to the file since
+// (live mode).
+class ResultMerger {
+public:
+    // Keeps the first `max_stored` matches; with a `sink`, gives them to it
+    // instead (line numbers rebased).
+    explicit ResultMerger(uint64_t max_stored, MatchSink* sink = nullptr);
+
+    // Continue `base`, a finished result of the lines before.
+    void start_from(Result&& base);
+    void add(Result&& part);
+    // True once max_stored matches are kept (or given to the sink): later
+    // ranges need none.
+    bool storage_full() const noexcept { return (sink_ ? sunk_ : acc_.matches.size()) >= max_stored_; }
+    uint64_t lines() const noexcept { return acc_.lines; }
+    // Groups by size (the `keep_groups` largest), time buckets in order.
+    Result finish(size_t keep_groups);
+
+private:
+    void set_time_unit(int64_t unit);
+    void add_time(const TimeCount& x);
+
+    Result acc_;
+    uint64_t max_stored_;
+    MatchSink* sink_;
+    uint64_t sunk_ = 0; // matches given to sink_
+    bool any_ = false;
+    std::unordered_map<std::string, size_t> group_at_;
+    std::unordered_map<int64_t, size_t> time_at_;
 };
 
 } // namespace fastlog::inspect

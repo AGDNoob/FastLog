@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 
 namespace fastlog::gui {
 
@@ -18,8 +19,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Matches kept per file in the GUI: 24 bytes each, so ~48 MB at most.
+// Matches kept per file in the GUI: 32 bytes each, so ~64 MB at most.
 constexpr uint64_t kMaxRowsPerFile = 2'000'000;
+// Error/warning groups kept per file. More than are shown, so that live
+// updates, which add to them, count the groups of the whole file.
+constexpr size_t kKeepGroups = 2000;
 
 std::string fmt_num(uint64_t n) {
     std::string s = std::to_string(n);
@@ -106,11 +110,24 @@ void App::worker_loop() {
             if (stop_) return;
             job = std::move(pending_);
             running_ = true;
+            running_append_ = job->append;
         }
         auto res = std::make_unique<Results>();
         res->paths = job->paths;
         res->options = job->options;
+        res->complete_lines = job->complete_lines;
         const auto t0 = std::chrono::steady_clock::now();
+        if (job->append) {
+            run_append(*job, *res);
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                ready_ = std::move(res);
+                running_ = false;
+                running_append_ = false;
+            }
+            if (win_) win_->wake();
+            continue;
+        }
         try {
             std::vector<InputEntry> entries;
             const bool multi = job->paths.size() > 1;
@@ -135,7 +152,11 @@ void App::worker_loop() {
             }
             if (entries.size() > 1) res->directory = true;
             const inspect::Query q(job->options);
-            res->files = Analyzer::analyze_files(entries, *pool_, &q);
+            AnalyzeOptions o;
+            o.query = &q;
+            o.complete_lines = job->complete_lines;
+            o.keep_groups = kKeepGroups;
+            res->files = Analyzer::analyze_files(entries, *pool_, o);
             for (const auto& f : res->files) res->bytes += f.total_bytes;
         } catch (const std::exception& e) {
             res->error = e.what();
@@ -183,6 +204,7 @@ void App::request_analysis() {
     auto job = std::make_unique<Job>();
     job->paths = paths_;
     job->options = current_options();
+    job->complete_lines = live_;
     {
         std::lock_guard<std::mutex> lock(mu_);
         pending_ = std::move(job);
@@ -230,6 +252,10 @@ void App::take_results() {
         r = std::move(ready_);
     }
     if (!r) return;
+    if (r->append) {
+        apply_append(*r);
+        return;
+    }
     const bool same_paths = cur_ && cur_->paths == r->paths;
     std::string cur_name;
     if (same_paths && current_file()) cur_name = current_file()->filename;
@@ -296,6 +322,11 @@ void App::take_results() {
 bool App::busy() const {
     std::lock_guard<std::mutex> lock(mu_);
     return running_ || pending_ || ready_;
+}
+
+bool App::analyzing() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return (running_ && !running_append_) || (pending_ && !pending_->append);
 }
 
 int App::tick_ms() const {
@@ -468,19 +499,151 @@ void App::export_lines() {
     notify(msg);
 }
 
-// Live mode: analyze again when a file's size changed.
+// Live mode: once a second, look whether the files have changed. A file
+// that only grew is analyzed from where the last analysis stopped, and the
+// new lines are added to what is shown: the cost depends on how much was
+// written, not on the size of the file. A file that shrank or was replaced
+// (log rotation) is analyzed again from the start. While live, analyses
+// stop at the last line break: the line after it may still be written.
 void App::check_live() {
     if (!live_ || !cur_ || busy()) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - live_checked_ < std::chrono::milliseconds(1000)) return;
     live_checked_ = now;
-    size_t checked = 0;
-    for (const FileStats& f : cur_->files) {
-        if (++checked > 2000) break;
+    auto job = std::make_unique<Job>();
+    job->paths = cur_->paths;
+    job->options = cur_->options;
+    job->complete_lines = true;
+    job->append = true;
+    bool full = false;
+    const size_t n = std::min<size_t>(cur_->files.size(), 2000);
+    for (size_t i = 0; i < n && !full; ++i) {
+        const FileStats& f = cur_->files[i];
         const std::string& p = f.source_path_utf8.empty() ? f.path_utf8 : f.source_path_utf8;
         std::error_code ec;
         const uint64_t size = fs::file_size(fs::u8path(p), ec);
-        if (!ec && size != (f.compressed_bytes ? f.compressed_bytes : f.total_bytes)) {
+        if (ec) continue; // gone for the moment (being rotated): keep what is shown
+        const uint64_t known = f.compressed_bytes ? f.compressed_bytes : f.total_bytes;
+        if (size == known) continue;
+        // Analyze again from the start: compressed files, files that shrank,
+        // files whose last line was shown before it was complete.
+        if (!f.ok() || f.compressed_bytes || size < known || (!cur_->complete_lines && f.insights.open_last_line)) {
+            full = true;
+            break;
+        }
+        AppendItem it;
+        it.file = i;
+        it.path = p;
+        it.from = f.analyzed_end;
+        it.old_size = known;
+        it.head_hash = f.head_hash;
+        it.head_len = f.head_len;
+        it.entry = f.insights.end_entry;
+        job->items.push_back(std::move(it));
+    }
+    if (full) {
+        keep_view_ = true;
+        request_analysis();
+        return;
+    }
+    if (job->items.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        pending_ = std::move(job);
+    }
+    cv_.notify_all();
+}
+
+// Worker thread: analyzes what was appended to the files of a live job.
+void App::run_append(const Job& job, Results& res) {
+    res.append = true;
+    res.complete_lines = true;
+    try {
+        const inspect::Query q(job.options);
+        for (const AppendItem& it : job.items) {
+            const fs::path path = fs::u8path(it.path);
+            // Same first bytes as before? Otherwise the file was replaced.
+            if (it.head_len) {
+                std::ifstream in(path, std::ios::binary);
+                std::string head(it.head_len, '\0');
+                in.read(&head[0], static_cast<std::streamsize>(head.size()));
+                if (!in || head_hash(head.data(), head.size()) != it.head_hash) {
+                    res.need_full = true;
+                    return;
+                }
+            }
+            AnalyzeOptions o;
+            o.query = &q;
+            o.complete_lines = true;
+            o.from = it.from;
+            o.entry = &it.entry;
+            o.keep_groups = kKeepGroups;
+            FileStats piece = Analyzer::analyze_file(path, *pool_, o);
+            if (!piece.ok() || piece.total_bytes < it.old_size) {
+                res.need_full = true;
+                return;
+            }
+            res.pieces.emplace_back(it.file, std::move(piece));
+        }
+    } catch (const std::exception&) {
+        res.need_full = true;
+    }
+}
+
+namespace {
+
+FileStats::Encoding combine_encoding(FileStats::Encoding a, FileStats::Encoding b) {
+    using E = FileStats::Encoding;
+    if (a == E::UTF16LE || a == E::UTF16BE) return a;
+    if (a == E::EightBit || b == E::EightBit) return E::EightBit;
+    if (a == E::UTF8 || b == E::UTF8) return E::UTF8;
+    return E::ASCII;
+}
+
+} // namespace
+
+// UI thread: adds the appended lines to what is shown. Rows only get added
+// at the end, so the selection and bookmarks stay where they are; a list
+// scrolled to its end follows the new lines.
+void App::apply_append(Results& r) {
+    if (!cur_ || r.paths != cur_->paths) return; // for something no longer shown
+    if (r.need_full) {
+        keep_view_ = true;
+        request_analysis();
+        return;
+    }
+    const auto* old_rows = matches();
+    const bool at_end = old_rows && scroll_ + visible_rows_ >= static_cast<double>(old_rows->size());
+    for (auto& [idx, piece] : r.pieces) {
+        if (idx >= cur_->files.size()) continue;
+        FileStats& f = cur_->files[idx];
+        cur_->bytes += piece.total_bytes - std::min(piece.total_bytes, f.total_bytes);
+        f.stats.merge(piece.stats);
+        f.encoding = combine_encoding(f.encoding, piece.encoding);
+        f.total_bytes = piece.total_bytes;
+        f.analyzed_end = piece.analyzed_end;
+        inspect::ResultMerger m(cur_->options.max_stored);
+        m.start_from(std::move(f.insights));
+        m.add(std::move(piece.insights));
+        f.insights = m.finish(kKeepGroups);
+    }
+    cur_->complete_lines = true;
+    reader_stale_ = true;
+    detail_row_ = -2;
+    if (const auto* rows = matches(); rows && at_end) {
+        scroll_ = std::max(0.0, static_cast<double>(static_cast<int64_t>(rows->size()) - visible_rows_));
+    }
+    dirty_ = true;
+}
+
+void App::toggle_live() {
+    live_ = !live_;
+    live_checked_ = std::chrono::steady_clock::now();
+    notify(live_ ? "Live: new lines are added as the file grows" : "Live mode off");
+    if (live_ || !cur_ || !cur_->complete_lines) return;
+    // While live, a last line without a line break was left out; show it.
+    for (const FileStats& f : cur_->files) {
+        if (f.ok() && !f.compressed_bytes && f.analyzed_end < f.total_bytes) {
             keep_view_ = true;
             request_analysis();
             return;
@@ -505,11 +668,12 @@ const std::vector<inspect::Match>* App::matches() const {
 void App::ensure_reader() {
     const FileStats* f = current_file();
     if (!f) return;
-    if (reader_path_ == f->path_utf8) return;
+    if (reader_path_ == f->path_utf8 && !reader_stale_) return;
     reader_ = std::make_unique<inspect::LineReader>();
     reader_->open(fs::u8path(f->path_utf8), source_encoding(*f), f->data_start);
+    if (reader_path_ != f->path_utf8) text_cache_.clear();
     reader_path_ = f->path_utf8;
-    text_cache_.clear();
+    reader_stale_ = false;
 }
 
 const std::string& App::line_text(uint64_t offset) {
@@ -778,9 +942,7 @@ void App::draw_topbar(const Rect& r) {
     {
         const Rect lr{bx, by, rw, bh};
         if (ui_.button(make_id("live"), lr, "", live_ ? Ui::ButtonKind::Primary : Ui::ButtonKind::Ghost, icons::live)) {
-            live_ = !live_;
-            live_checked_ = std::chrono::steady_clock::now();
-            notify(live_ ? "Live: the view updates when the file grows" : "Live mode off");
+            toggle_live();
         }
         if (ui_.hovering(lr)) ui_.tooltip_text(live_ ? "Live mode is on: click to stop" : "Live mode: update when the file grows");
     }
@@ -813,7 +975,7 @@ void App::draw_status(const Rect& r) {
     c.fill_rect(r, t.panel);
     c.fill_rect({r.x, r.y, r.w, 1}, t.border);
     int x = r.x + ui_.sc(12);
-    const bool busy = this->busy();
+    const bool busy = analyzing();
     if (busy) {
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
         icons::spinner(c, {x, r.y + (r.h - ui_.sc(14)) / 2, ui_.sc(14), ui_.sc(14)}, t.accent, secs);
@@ -869,7 +1031,7 @@ void App::draw_sidebar(const Rect& r) {
     };
 
     if (!cur_) {
-        if (busy()) {
+        if (analyzing()) {
             c.text_in(ui_.sans(), {x, y, w, ui_.sc(20)}, "Reading files\xE2\x80\xA6", t.dim);
         }
         c.pop_clip();
@@ -1279,11 +1441,12 @@ void App::draw_timeline(const Rect& r) {
     // ---- position in the file
     labels("start of file", "end of file");
     uint64_t peak = 1;
-    for (int i = 0; i < inspect::kHistogramBuckets; ++i) peak = std::max<uint64_t>(peak, res.hist_errors[i] + res.hist_warnings[i]);
+    const inspect::PositionHistogram h = inspect::position_histogram(res, f->total_bytes);
+    for (int i = 0; i < inspect::kHistogramBuckets; ++i) peak = std::max<uint64_t>(peak, h.errors[i] + h.warnings[i]);
     const double bw = bars.w / static_cast<double>(inspect::kHistogramBuckets);
     for (int i = 0; i < inspect::kHistogramBuckets; ++i) {
-        column(bars.x + static_cast<int>(i * bw), bars.x + static_cast<int>((i + 1) * bw) - 1, res.hist_errors[i],
-               res.hist_warnings[i], peak);
+        column(bars.x + static_cast<int>(i * bw), bars.x + static_cast<int>((i + 1) * bw) - 1, h.errors[i],
+               h.warnings[i], peak);
     }
     if (m && !m->empty()) {
         const size_t a = std::min(m->size() - 1, static_cast<size_t>(scroll_));
@@ -1318,7 +1481,7 @@ void App::draw_list(const Rect& r) {
     c.stroke_round_rect(panel, ui_.sc(8), 1.0f, t.border);
 
     if (!f || !m) {
-        if (busy()) {
+        if (analyzing()) {
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
             const int s = ui_.sc(28);
             icons::spinner(c, {panel.x + (panel.w - s) / 2, panel.y + panel.h / 2 - s, s, s}, t.accent, secs);
@@ -1361,7 +1524,7 @@ void App::draw_list(const Rect& r) {
     const int64_t n = static_cast<int64_t>(m->size());
 
     if (n == 0) {
-        const bool busy = this->busy();
+        const bool busy = analyzing();
         c.text_in(ui_.sans(), {body.x, body.y + body.h / 2 - ui_.sc(30), body.w, ui_.sc(22)},
                   busy ? "Searching\xE2\x80\xA6" : "No lines match.", t.dim, 1);
         if (!busy) {

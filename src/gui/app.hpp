@@ -43,6 +43,7 @@ public:
     // -1 = only on input.
     int tick_ms() const;
     bool busy() const; // analysis queued or running
+    bool analyzing() const; // a full analysis (not a live update) is queued or running
     Cursor cursor() const { return ui_.cursor; }
 
     // For screenshots / tests.
@@ -58,6 +59,16 @@ public:
         return notice_;
     }
     void show_browser(const std::string& dir);
+    // Live mode (tests): switch it, and look for changes now.
+    void set_live(bool on) {
+        if (on != live_) toggle_live();
+    }
+    void live_check_now() {
+        live_checked_ = {};
+        check_live();
+    }
+    const FileStats* shown_file() const { return current_file(); }
+    const inspect::Options* shown_options() const { return cur_ ? &cur_->options : nullptr; }
 
 private:
     struct Results {
@@ -68,10 +79,28 @@ private:
         double seconds = 0;
         uint64_t bytes = 0;
         std::string error;
+        bool complete_lines = false; // analyzed up to the last line break (live mode)
+        // A live update: the lines appended to some files, to add to the
+        // shown results (pieces: file index, analysis of the new part), or
+        // need_full if a file was replaced and must be analyzed again.
+        bool append = false;
+        bool need_full = false;
+        std::vector<std::pair<size_t, FileStats>> pieces;
+    };
+    // A file that grew: analyze it from `from` on.
+    struct AppendItem {
+        size_t file = 0;
+        std::string path;
+        uint64_t from = 0, old_size = 0, head_hash = 0;
+        uint32_t head_len = 0;
+        inspect::EntryState entry;
     };
     struct Job {
         std::vector<std::string> paths;
         inspect::Options options;
+        bool complete_lines = false;
+        bool append = false;
+        std::vector<AppendItem> items;
     };
 
     void worker_loop();
@@ -108,6 +137,9 @@ private:
     void go_to_line(uint64_t line, uint64_t offset);
     void export_lines();
     void check_live();
+    void toggle_live();
+    void run_append(const Job& job, Results& res); // worker thread
+    void apply_append(Results& r);
     int64_t row_of_offset(uint64_t offset) const; // -1 if not among the shown rows
     void notify(const std::string& s, bool error = false);
 
@@ -124,6 +156,7 @@ private:
     std::unique_ptr<Job> pending_;
     std::unique_ptr<Results> ready_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> running_append_{false};
     bool stop_ = false;
     std::chrono::steady_clock::time_point started_;
 
@@ -165,6 +198,7 @@ private:
 
     std::unique_ptr<inspect::LineReader> reader_;
     std::string reader_path_;
+    bool reader_stale_ = false; // the file grew: open it again (the cached texts stay valid)
     std::unordered_map<uint64_t, std::string> text_cache_;
     std::string empty_;
 

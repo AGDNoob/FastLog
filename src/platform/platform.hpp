@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fastlog {
@@ -52,6 +53,13 @@ public:
     // Size on disk now (the file may have grown since open); size() is
     // updated too. Used to follow growing logs.
     uint64_t refresh_size() noexcept;
+
+    // Which file this is (volume and file index, device and inode), to tell
+    // whether a path still names the file that is open. {0, 0} if unknown.
+    std::pair<uint64_t, uint64_t> identity() const noexcept;
+    // A path that opens this same file now, also after it was renamed (log
+    // rotation); empty if there is none.
+    std::filesystem::path current_path() const;
 
     unsigned long error() const noexcept { return error_; }
     std::string describe_error() const;

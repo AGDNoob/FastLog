@@ -63,6 +63,12 @@ struct FileStats {
     std::string source_path_utf8; // the path as given / listed
     uint64_t compressed_bytes = 0; // size of the .gz file (0: not compressed)
     uint64_t data_start = 0;    // first byte after the BOM
+    // Live mode: where the analysis stopped (the file size, or the end of
+    // the last complete line), and a hash of the first head_len bytes, to
+    // tell an appended file from a replaced one.
+    uint64_t analyzed_end = 0;
+    uint64_t head_hash = 0;
+    uint32_t head_len = 0;
     bool byte_stats = true;     // false: only lines were inspected (fast search),
                                 // the byte statistics in `stats` are not filled in
     inspect::Result insights;   // levels, keywords, matches (if inspected)

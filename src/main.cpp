@@ -562,26 +562,93 @@ int main(int argc, char* argv[]) {
             return cli::follow(entries, query, cfg, tail);
         }
 
-        const auto stats = Analyzer::analyze_files(entries, pool, &query, byte_stats);
+        auto report_error = [&](const FileStats& s) {
+            out.flush();
+            std::cerr << "file=" << s.filename << "\nerror=" << s.error_message << "\n";
+            any_failed = true;
+        };
+        auto print_time = [&](uint64_t bytes, size_t files) {
+            if (!show_time) return;
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "elapsed=%.1f ms, %s in %zu file(s), %.2f GB/s, %u threads\n", secs * 1000.0,
+                         cli::format_bytes(bytes).c_str(), files, secs > 0 ? bytes / secs / 1e9 : 0.0, pool.size());
+        };
+
+        if (cfg.mode == cli::Mode::Lines && !json && !merge) {
+            // Lines are printed while the files are analyzed, in file order,
+            // instead of being collected first: memory stays small however
+            // many lines are selected. Large files one at a time (each on all
+            // threads), runs of small ones in parallel batches.
+            constexpr uint64_t kLargeFile = 4ull * 1024 * 1024;
+            constexpr uint64_t kBatchBytes = 64ull * 1024 * 1024;
+            constexpr size_t kBatchFiles = 256;
+            uint64_t selected = 0, bytes = 0;
+            size_t ok_files = 0;
+            for (size_t i = 0; i < entries.size();) {
+                if (entries[i].size >= kLargeFile) {
+                    cli::LinePrinter printer(out, cfg, entries[i].display);
+                    AnalyzeOptions o;
+                    o.query = &query;
+                    o.byte_stats = byte_stats;
+                    o.sink = &printer;
+                    FileStats s = Analyzer::analyze_file(entries[i].path, pool, o);
+                    printer.finish();
+                    s.filename = entries[i].display;
+                    if (s.ok()) {
+                        selected += s.insights.selected;
+                        bytes += s.total_bytes;
+                        ++ok_files;
+                    } else {
+                        report_error(s);
+                    }
+                    ++i;
+                    continue;
+                }
+                size_t j = i;
+                uint64_t batch_bytes = 0;
+                while (j < entries.size() && entries[j].size < kLargeFile && j - i < kBatchFiles &&
+                       batch_bytes < kBatchBytes) {
+                    batch_bytes += entries[j].size;
+                    ++j;
+                }
+                const std::vector<InputEntry> batch(entries.begin() + static_cast<long>(i),
+                                                    entries.begin() + static_cast<long>(j));
+                const auto res = Analyzer::analyze_files(batch, pool, &query, byte_stats);
+                for (const auto& s : res) {
+                    if (!s.ok()) {
+                        report_error(s);
+                        continue;
+                    }
+                    cli::print_lines(out, s, cfg);
+                    selected += s.insights.selected;
+                    bytes += s.total_bytes;
+                    ++ok_files;
+                }
+                i = j;
+            }
+            out.flush();
+            print_time(bytes, ok_files);
+            return any_failed ? 2 : (selected ? 0 : 1);
+        }
+
+        auto stats = Analyzer::analyze_files(entries, pool, &query, byte_stats);
 
         // An unreadable file is reported on stderr and makes the exit code
         // non-zero, but doesn't hide the other files' results.
-        std::vector<FileStats> ok_stats;
-        ok_stats.reserve(stats.size());
         uint64_t selected = 0;
         for (const auto& s : stats) {
-            if (s.ok()) {
-                ok_stats.push_back(s);
-                selected += s.insights.selected;
-            } else {
-                std::cerr << "file=" << s.filename << "\nerror=" << s.error_message << "\n";
-                any_failed = true;
-            }
+            if (s.ok()) selected += s.insights.selected;
+            else report_error(s);
         }
+        if (json) cli::print_json(out, stats, cfg, VERSION);
+        std::vector<FileStats> ok_stats; // moved, not copied: they may hold millions of lines
+        ok_stats.reserve(stats.size());
+        for (auto& s : stats) {
+            if (s.ok()) ok_stats.push_back(std::move(s));
+        }
+        stats.clear();
 
-        if (json) {
-            cli::print_json(out, stats, cfg, VERSION);
-        } else {
+        if (!json) {
             const bool several = ok_stats.size() > 1;
             switch (cfg.mode) {
                 case cli::Mode::Stats:
@@ -629,13 +696,10 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (show_time) {
-            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        {
             uint64_t bytes = 0;
             for (const auto& s : ok_stats) bytes += s.total_bytes;
-            std::fprintf(stderr, "elapsed=%.1f ms, %s in %zu file(s), %.2f GB/s, %u threads\n", secs * 1000.0,
-                         cli::format_bytes(bytes).c_str(), ok_stats.size(), secs > 0 ? bytes / secs / 1e9 : 0.0,
-                         pool.size());
+            print_time(bytes, ok_stats.size());
         }
         if (selects) return any_failed ? 2 : (selected ? 0 : 1);
     } catch (const std::exception& e) {

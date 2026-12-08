@@ -88,6 +88,28 @@ uint64_t InputFile::refresh_size() noexcept {
     return size_;
 }
 
+std::pair<uint64_t, uint64_t> InputFile::identity() const noexcept {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (native_ == -1 || !GetFileInformationByHandle(as_handle(native_), &info)) return {0, 0};
+    return {info.dwVolumeSerialNumber + 1ull, (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow};
+}
+
+std::filesystem::path InputFile::current_path() const {
+    if (native_ == -1) return {};
+    std::wstring buf(512, L'\0');
+    for (int tries = 0; tries < 2; ++tries) {
+        const DWORD n = GetFinalPathNameByHandleW(as_handle(native_), buf.data(), static_cast<DWORD>(buf.size()),
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return std::filesystem::path(buf);
+        }
+        buf.assign(n + 1, L'\0');
+    }
+    return {};
+}
+
 namespace {
 std::string win32_message(unsigned long e) {
     char buf[256];

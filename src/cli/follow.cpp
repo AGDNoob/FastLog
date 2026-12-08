@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <string>
 
 namespace fastlog::cli {
@@ -19,6 +20,11 @@ constexpr size_t kHeadBytes = 256;        // compared to notice a replaced file
 struct Watched {
     InputEntry entry;
     std::filesystem::path native;
+    // The file stays open: after log rotation by renaming, the rest of the
+    // old file is still read through it before the new file is followed.
+    std::unique_ptr<platform::InputFile> file;
+    std::filesystem::path read_path; // opens the open file (lines are read back through it)
+    bool track_path = false;         // read_path follows the file when it is renamed
     int utf16 = 0;         // 0 = 8-bit/UTF-8, 1 = UTF-16 LE, 2 = UTF-16 BE
     uint64_t data_start = 0;
     uint64_t pos = 0;      // everything before this is done; a line start
@@ -130,7 +136,7 @@ void print_matches(Out& out, const Config& cfg, const Watched& w, const std::vec
     if (first >= ms.size()) return;
     FileStats s;
     s.filename = w.entry.display;
-    const auto u8 = w.entry.path.u8string();
+    const auto u8 = w.read_path.u8string();
     s.path_utf8.assign(u8.begin(), u8.end());
     s.encoding = w.utf16 == 1   ? FileStats::Encoding::UTF16LE
                  : w.utf16 == 2 ? FileStats::Encoding::UTF16BE
@@ -152,16 +158,33 @@ std::string read_head(platform::InputFile& f) {
 
 // Opens the file, prints its last `tail` selected lines and remembers
 // where they end.
-bool start(Watched& w, const inspect::Query& q, Out& out, const Config& cfg, uint64_t tail, std::vector<char>& buf) {
-    platform::InputFile f;
-    if (!f.open(w.native)) {
-        std::fprintf(stderr, "%s: %s\n", w.entry.display.c_str(), f.describe_error().c_str());
-        return false;
-    }
-    w.head = read_head(f);
+// Makes `f` the followed file: where its lines can be read back, its
+// encoding from the first bytes.
+void attach(Watched& w, std::unique_ptr<platform::InputFile> f) {
+    w.file = std::move(f);
+    w.read_path = w.file->current_path();
+    std::error_code ec;
+    w.track_path = !w.read_path.empty() && std::filesystem::exists(w.read_path, ec);
+    if (!w.track_path) w.read_path = w.native;
+    w.head = read_head(*w.file);
     const auto enc = Analyzer::detect_encoding(reinterpret_cast<const unsigned char*>(w.head.data()), w.head.size());
     w.utf16 = enc.utf16;
     w.data_start = enc.bom_len;
+    w.pos = w.data_start;
+    w.line = 0;
+    w.state = {};
+}
+
+// Opens the file, prints its last `tail` selected lines and remembers
+// where they end.
+bool start(Watched& w, const inspect::Query& q, Out& out, const Config& cfg, uint64_t tail, std::vector<char>& buf) {
+    auto file = std::make_unique<platform::InputFile>();
+    if (!file->open(w.native)) {
+        std::fprintf(stderr, "%s: %s\n", w.entry.display.c_str(), file->describe_error().c_str());
+        return false;
+    }
+    attach(w, std::move(file));
+    platform::InputFile& f = *w.file;
     const uint64_t end = last_line_end(f, w, f.size(), buf);
 
     // Look at the end of the file first and go further back only if it
@@ -179,6 +202,34 @@ bool start(Watched& w, const inspect::Query& q, Out& out, const Config& cfg, uin
     print_matches(out, cfg, w, r.matches, n > tail ? static_cast<size_t>(n - tail) : 0, base);
     w.pos = end;
     w.line = base + r.lines;
+    return true;
+}
+
+// Inspects and prints new lines of the open file, at most one buffer
+// full. `all`: also a last line without a line break. Returns false if
+// there is nothing (complete) to read.
+bool read_new(Watched& w, const inspect::Query& q, Out& out, const Config& cfg, std::vector<char>& buf, uint64_t size,
+              bool all) {
+    if (size <= w.pos) return false;
+    platform::InputFile& f = *w.file;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(size - w.pos, buf.size()));
+    const size_t got = f.read_at(w.pos, buf.data(), want);
+    size_t len = all ? got - got % (w.utf16 ? 2 : 1) : complete_lines(buf.data(), got, w.utf16);
+    if (len == 0) {
+        // The last line isn't finished yet -- unless it is longer than the
+        // whole buffer; then take what is there.
+        if (got < buf.size()) return false;
+        len = got - got % (w.utf16 ? 2 : 1);
+    }
+    inspect::ChunkInspector ins(q, w.pos + len);
+    ins.set_entry_state(w.state);
+    feed(ins, w, buf.data(), len, w.pos);
+    ins.finish();
+    w.state = ins.entry_state();
+    const inspect::Result& r = ins.result();
+    print_matches(out, cfg, w, r.matches, 0, w.line);
+    w.line += r.lines;
+    w.pos += len;
     return true;
 }
 
@@ -210,56 +261,51 @@ int follow(const std::vector<InputEntry>& files, const inspect::Query& query, co
     for (;;) {
         bool behind = false;
         for (Watched& w : watched) {
-            platform::InputFile f;
-            if (!f.open(w.native)) {
-                if (!w.unavailable) {
-                    std::fprintf(stderr, "%s: can't be opened right now (%s); still watching\n",
-                                 w.entry.display.c_str(), f.describe_error().c_str());
-                }
-                w.unavailable = true;
-                continue;
+            platform::InputFile& f = *w.file;
+            const uint64_t size = f.refresh_size();
+            if (w.track_path) { // the name may have changed (rotation)
+                std::filesystem::path now = f.current_path();
+                if (!now.empty()) w.read_path = std::move(now);
             }
-            w.unavailable = false;
-            const uint64_t size = f.size();
-            // Shorter than before, or different first bytes: truncated or
-            // replaced (log rotation). Start over.
+            // Shorter than before, or different first bytes: truncated in
+            // place or rewritten. Start over.
             const std::string head = read_head(f);
             const size_t same = std::min(head.size(), w.head.size());
             if (size < w.pos || head.compare(0, same, w.head, 0, same) != 0) {
                 std::fprintf(stderr, "%s: file was truncated or replaced; reading it from the start\n",
                              w.entry.display.c_str());
-                const auto enc =
-                    Analyzer::detect_encoding(reinterpret_cast<const unsigned char*>(head.data()), head.size());
-                w.utf16 = enc.utf16;
-                w.data_start = enc.bom_len;
-                w.pos = w.data_start;
-                w.line = 0;
-                w.state = {};
-                w.head = head;
+                attach(w, std::move(w.file));
+                behind = true;
+                continue;
             } else if (head.size() > w.head.size()) {
                 w.head = head;
             }
-            if (size <= w.pos) continue;
-
-            const size_t want = static_cast<size_t>(std::min<uint64_t>(size - w.pos, buf.size()));
-            const size_t got = f.read_at(w.pos, buf.data(), want);
-            size_t len = complete_lines(buf.data(), got, w.utf16);
-            if (len == 0) {
-                // The last line isn't finished yet -- unless it is longer
-                // than the whole buffer; then take what is there.
-                if (got < buf.size()) continue;
-                len = got - got % (w.utf16 ? 2 : 1);
+            if (read_new(w, q, out, cfg, buf, size, false) && w.pos < size) {
+                behind = true;
+                continue;
             }
-            inspect::ChunkInspector ins(q, w.pos + len);
-            ins.set_entry_state(w.state);
-            feed(ins, w, buf.data(), len, w.pos);
-            ins.finish();
-            w.state = ins.entry_state();
-            const inspect::Result& r = ins.result();
-            print_matches(out, cfg, w, r.matches, 0, w.line);
-            w.line += r.lines;
-            w.pos += len;
-            if (w.pos < size) behind = true;
+            // Log rotation by renaming: another file has the name now.
+            // The old one is read to its end (above); then follow the new one.
+            auto next = std::make_unique<platform::InputFile>();
+            if (!next->open(w.native)) {
+                if (!w.unavailable) {
+                    std::fprintf(stderr, "%s: can't be opened right now (%s); still watching\n",
+                                 w.entry.display.c_str(), next->describe_error().c_str());
+                }
+                w.unavailable = true;
+                continue;
+            }
+            w.unavailable = false;
+            const auto a = f.identity(), b = next->identity();
+            const bool other = (a.first || a.second) && (b.first || b.second)
+                                   ? a != b
+                                   : next->size() < w.pos || read_head(*next).compare(0, same, w.head, 0, same) != 0;
+            if (!other) continue;
+            while (read_new(w, q, out, cfg, buf, f.refresh_size(), true)) {
+            } // the rest, also a last line without a line break
+            std::fprintf(stderr, "%s: file was rotated; following the new file\n", w.entry.display.c_str());
+            attach(w, std::move(next));
+            behind = true;
         }
         out.flush();
         if (!behind) platform::sleep_ms(250);

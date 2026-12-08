@@ -42,7 +42,25 @@ struct Group {
     Level level = Level::None;
 };
 
+// State carried from one line to the next: the entry (head line plus its
+// continuation lines) the current line may belong to.
+struct EntryState {
+    bool open = false;
+    bool has_time = false; // the head line starts with a timestamp
+    Level level = Level::None;
+    int64_t time = INT64_MIN;      // the head line's time (if computed)
+    int64_t last_time = INT64_MIN; // last timestamp seen in any line
+};
+
+// Columns of the "where in the file" histogram that is shown and printed.
 constexpr int kHistogramBuckets = 120;
+// Buckets it is stored in: pos_unit bytes each, pos_unit a power of two.
+// Because a bucket covers a fixed byte range, results of consecutive
+// parts of a file, and a file that has grown, can be added up exactly.
+constexpr int kPositionBuckets = 480;
+
+// Smallest power of two that covers `file_size` in kPositionBuckets buckets.
+uint64_t position_unit(uint64_t file_size) noexcept;
 
 struct Result {
     bool enabled = false;      // false: the file was only measured, not inspected
@@ -66,14 +84,43 @@ struct Result {
     std::vector<Match> matches; // the first max_stored selected lines, in file order
     std::vector<Group> groups;  // most frequent first
     uint64_t grouped_lines = 0; // error/warning lines covered by `groups`
-    // Where errors/warnings are: counts per 1/kHistogramBuckets of the file.
-    std::array<uint32_t, kHistogramBuckets> hist_errors{};
-    std::array<uint32_t, kHistogramBuckets> hist_warnings{};
+    // Where errors/warnings are: counts per pos_unit bytes of the file
+    // (see position_histogram()).
+    uint64_t pos_unit = 1;
+    std::array<uint32_t, kPositionBuckets> pos_errors{};
+    std::array<uint32_t, kPositionBuckets> pos_warnings{};
+    // After the last line: the entry still open (to continue the analysis
+    // of a growing file), and whether that line had no line break.
+    EntryState end_entry;
+    bool open_last_line = false;
 
     uint64_t errors() const noexcept {
         return level_lines[static_cast<int>(Level::Error)] + level_lines[static_cast<int>(Level::Fatal)];
     }
     uint64_t warnings() const noexcept { return level_lines[static_cast<int>(Level::Warning)]; }
+};
+
+// Errors and warnings per 1/kHistogramBuckets of a file of `file_size`
+// bytes. A stored bucket that spans two columns is split by overlap.
+struct PositionHistogram {
+    std::array<uint32_t, kHistogramBuckets> errors{}, warnings{};
+};
+PositionHistogram position_histogram(const Result& r, uint64_t file_size);
+
+// Receives selected lines in file order instead of storing them (the
+// command line prints them while the rest of the file is analyzed).
+class MatchSink {
+public:
+    virtual ~MatchSink() = default;
+    // Before the first match: the file the offsets refer to (for a .gz
+    // file, its decompressed copy), where its text starts, and whether it
+    // is UTF-16 (0 = no, 1 = LE, 2 = BE).
+    virtual void begin(const std::string& path_utf8, uint64_t data_start, int utf16) {
+        (void)path_utf8;
+        (void)data_start;
+        (void)utf16;
+    }
+    virtual void match(const Match& m) = 0;
 };
 
 } // namespace fastlog::inspect

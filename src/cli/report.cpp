@@ -269,59 +269,91 @@ void print_aggregate(Out& out, const std::vector<FileStats>& files) {
 // Matching lines (with context)
 // ===========================================================================
 
+LinePrinter::LinePrinter(Out& out, const Config& cfg, std::string filename)
+    : out_(out), cfg_(cfg), filename_(std::move(filename)) {
+    if (cfg.query && cfg.query->has_text_criteria()) hl_ = std::make_unique<inspect::Highlighter>(*cfg.query);
+}
+
+LinePrinter::~LinePrinter() = default;
+
+void LinePrinter::begin(const std::string& path_utf8, uint64_t data_start, int utf16) {
+    open(path_utf8, utf16 == 1   ? inspect::SourceEncoding::Utf16LE
+                    : utf16 == 2 ? inspect::SourceEncoding::Utf16BE
+                                 : inspect::SourceEncoding::Auto,
+         data_start);
+}
+
+void LinePrinter::open(const std::string& path_utf8, inspect::SourceEncoding enc, uint64_t data_start) {
+    rd_ = std::make_unique<inspect::LineReader>();
+    failed_ = !rd_->open(std::filesystem::u8path(path_utf8), enc, data_start);
+    if (failed_) std::fprintf(stderr, "%s: %s\n", filename_.c_str(), rd_->describe_error().c_str());
+}
+
+void LinePrinter::match(const inspect::Match& m) {
+    if (failed_ || count_ >= cfg_.max_count) return;
+    if (have_pending_) print_pending(m.line);
+    pending_ = m;
+    have_pending_ = true;
+    ++count_;
+}
+
+void LinePrinter::finish() {
+    if (have_pending_) print_pending(UINT64_MAX);
+    have_pending_ = false;
+}
+
+// Prints the pending match with the context lines around it; the lines
+// after it stop before `next_line`, the next match.
+void LinePrinter::print_pending(uint64_t next_line) {
+    if (failed_ || !rd_) return;
+    inspect::LineReader& rd = *rd_;
+    const inspect::Match& m = pending_;
+    if (m.line <= last_printed_) return; // already printed as context... can't be, but be safe
+    const bool context = cfg_.before || cfg_.after;
+
+    // Lines before the match, back to (not including) the last printed one.
+    std::vector<std::pair<uint64_t, uint64_t>> pre; // line, offset
+    uint64_t off = m.offset;
+    for (unsigned k = 1; k <= cfg_.before; ++k) {
+        if (m.line - k <= last_printed_ || m.line <= k) break;
+        off = rd.prev_line_start(off);
+        if (off == inspect::LineReader::kNone) break;
+        pre.push_back({m.line - k, off});
+    }
+    std::reverse(pre.begin(), pre.end());
+    const uint64_t first = pre.empty() ? m.line : pre.front().first;
+    if (context && last_printed_ && first > last_printed_ + 1) {
+        out_ << (cfg_.color ? "\x1b[36m--\x1b[0m\n" : "--\n");
+    }
+    for (const auto& [line, o] : pre) {
+        bool tr = false;
+        std::string t = rd.text_at(o, 64 * 1024, &tr);
+        print_line(out_, cfg_, filename_, line, '-', Level::None, t, tr, false, nullptr);
+    }
+    bool tr = false;
+    std::string t = rd.text_at(m.offset, 64 * 1024, &tr);
+    print_line(out_, cfg_, filename_, m.line, ':', m.level, t, tr, true, hl_.get());
+    last_printed_ = m.line;
+
+    // Lines after, until the next match takes over.
+    off = m.offset;
+    for (unsigned k = 1; k <= cfg_.after; ++k) {
+        if (m.line + k >= next_line) break;
+        off = rd.next_line_start(off);
+        if (off == inspect::LineReader::kNone) break;
+        std::string ct = rd.text_at(off, 64 * 1024, &tr);
+        print_line(out_, cfg_, filename_, m.line + k, '-', Level::None, ct, tr, false, nullptr);
+        last_printed_ = m.line + k;
+    }
+}
+
 void print_lines(Out& out, const FileStats& s, const Config& cfg) {
     const auto& matches = s.insights.matches;
     if (matches.empty()) return;
-    inspect::LineReader rd;
-    if (!rd.open(std::filesystem::u8path(s.path_utf8), source_encoding(s), s.data_start)) {
-        std::fprintf(stderr, "%s: %s\n", s.filename.c_str(), rd.describe_error().c_str());
-        return;
-    }
-    std::unique_ptr<inspect::Highlighter> hl;
-    if (cfg.query && cfg.query->has_text_criteria()) hl = std::make_unique<inspect::Highlighter>(*cfg.query);
-    const bool context = cfg.before || cfg.after;
-    uint64_t last_printed = 0; // line number; 0 = nothing yet
-    const size_t n = static_cast<size_t>(std::min<uint64_t>(matches.size(), cfg.max_count));
-    for (size_t i = 0; i < n; ++i) {
-        const inspect::Match& m = matches[i];
-        if (m.line <= last_printed) continue; // already printed as context... can't be, but be safe
-
-        // Lines before the match, back to (not including) the last printed one.
-        std::vector<std::pair<uint64_t, uint64_t>> pre; // line, offset
-        uint64_t off = m.offset;
-        for (unsigned k = 1; k <= cfg.before; ++k) {
-            if (m.line - k <= last_printed || m.line <= k) break;
-            off = rd.prev_line_start(off);
-            if (off == inspect::LineReader::kNone) break;
-            pre.push_back({m.line - k, off});
-        }
-        std::reverse(pre.begin(), pre.end());
-        const uint64_t first = pre.empty() ? m.line : pre.front().first;
-        if (context && last_printed && first > last_printed + 1) {
-            out << (cfg.color ? "\x1b[36m--\x1b[0m\n" : "--\n");
-        }
-        for (const auto& [line, o] : pre) {
-            bool tr = false;
-            std::string t = rd.text_at(o, 64 * 1024, &tr);
-            print_line(out, cfg, s.filename, line, '-', Level::None, t, tr, false, nullptr);
-        }
-        bool tr = false;
-        std::string t = rd.text_at(m.offset, 64 * 1024, &tr);
-        print_line(out, cfg, s.filename, m.line, ':', m.level, t, tr, true, hl.get());
-        last_printed = m.line;
-
-        // Lines after, until the next match takes over.
-        const uint64_t next_match = i + 1 < n ? matches[i + 1].line : UINT64_MAX;
-        off = m.offset;
-        for (unsigned k = 1; k <= cfg.after; ++k) {
-            if (m.line + k >= next_match) break;
-            off = rd.next_line_start(off);
-            if (off == inspect::LineReader::kNone) break;
-            std::string ct = rd.text_at(off, 64 * 1024, &tr);
-            print_line(out, cfg, s.filename, m.line + k, '-', Level::None, ct, tr, false, nullptr);
-            last_printed = m.line + k;
-        }
-    }
+    LinePrinter p(out, cfg, s.filename);
+    p.open(s.path_utf8, source_encoding(s), s.data_start);
+    for (const inspect::Match& m : matches) p.match(m);
+    p.finish();
 }
 
 void print_merged(Out& out, const std::vector<FileStats>& files, const Config& cfg) {
@@ -379,16 +411,17 @@ std::string format_duration(int64_t ms) {
     return fixed(s / 86400, 1) + " days";
 }
 
-void print_histogram(Out& out, const inspect::Result& r, bool color) {
+void print_histogram(Out& out, const inspect::Result& r, uint64_t file_size, bool color) {
     // 120 buckets -> 60 columns
     constexpr int kCols = 60;
     std::array<uint64_t, kCols> col{};
     std::array<uint64_t, kCols> err{};
     uint64_t peak = 0;
+    const inspect::PositionHistogram h = inspect::position_histogram(r, file_size);
     for (int i = 0; i < inspect::kHistogramBuckets; ++i) {
         const int c = i * kCols / inspect::kHistogramBuckets;
-        col[c] += r.hist_errors[i] + r.hist_warnings[i];
-        err[c] += r.hist_errors[i];
+        col[c] += h.errors[i] + h.warnings[i];
+        err[c] += h.errors[i];
     }
     for (auto v : col) peak = std::max(peak, v);
     if (peak == 0) return;
@@ -541,7 +574,7 @@ void print_summary(Out& out, const FileStats& s, const Config& cfg) {
                 << " more (--top N to see more)" << (c ? kReset : "") << "\n";
         }
     }
-    if (!print_time_histogram(out, r, c)) print_histogram(out, r, c);
+    if (!print_time_histogram(out, r, c)) print_histogram(out, r, s.total_bytes, c);
 }
 
 void print_summary_total(Out& out, const std::vector<FileStats>& files) {
@@ -676,10 +709,11 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
                 json_string(out, g.pattern);
                 out << "}";
             }
+            const inspect::PositionHistogram h = inspect::position_histogram(r, s.total_bytes);
             out << "],\"histogram\":{\"buckets\":" << std::to_string(inspect::kHistogramBuckets) << ",\"errors\":[";
-            for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(r.hist_errors[i]);
+            for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(h.errors[i]);
             out << "],\"warnings\":[";
-            for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(r.hist_warnings[i]);
+            for (int i = 0; i < inspect::kHistogramBuckets; ++i) out << (i ? "," : "") << std::to_string(h.warnings[i]);
             out << "]},\"timeline\":{\"unit_ms\":" << std::to_string(r.time_unit) << ",\"buckets\":[";
             for (size_t i = 0; i < r.time_counts.size(); ++i) {
                 const auto& tc = r.time_counts[i];

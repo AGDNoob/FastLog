@@ -18,6 +18,8 @@ constexpr size_t kMaxGroupsPerChunk = 20000;
 constexpr size_t kGroupTextBytes = 240;
 // Time buckets kept before they are made coarser (minute -> hour -> day).
 constexpr size_t kMaxTimeBuckets = 100000;
+// Distinct groups a merged result tracks (the largest are kept at the end).
+constexpr size_t kMaxGroupsMerged = 200000;
 // Criteria with more terms than this don't fit the per-line bit masks.
 constexpr size_t kMaxTerms = 64;
 
@@ -34,8 +36,18 @@ inline bool is_word_byte(unsigned char c) noexcept {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
 }
 
+// Is p[pos] right after a terminal color code ("\x1b[31mERROR")?
+inline bool after_color(const char* p, size_t pos) noexcept {
+    if (pos < 3 || p[pos - 1] != 'm') return false;
+    for (size_t k = pos - 1; k > 0 && pos - k < 10; --k) {
+        if (p[k - 1] == '\x1b' && p[k] == '[') return true;
+        if (!(p[k - 1] >= '0' && p[k - 1] <= '9') && p[k - 1] != ';' && p[k - 1] != '[') return false;
+    }
+    return false;
+}
+
 inline bool is_whole_word(const char* p, size_t len, size_t pos, size_t wlen) noexcept {
-    const bool left = pos == 0 || !is_word_byte(static_cast<unsigned char>(p[pos - 1]));
+    const bool left = pos == 0 || !is_word_byte(static_cast<unsigned char>(p[pos - 1])) || after_color(p, pos);
     const bool right = pos + wlen >= len || !is_word_byte(static_cast<unsigned char>(p[pos + wlen]));
     return left && right;
 }
@@ -48,7 +60,7 @@ bool is_level_token(const char* p, size_t len, size_t pos, size_t wlen) noexcept
         if (p[pos + i] >= 'a' && p[pos + i] <= 'z') { upper = false; break; }
     }
     if (upper) return true; // ERROR, WARN, INFO
-    if (pos == 0) return true; // "error: ...", "Info  ..."
+    if (pos == 0 || after_color(p, pos)) return true; // "error: ...", "Info  ...", colored
     const char l = p[pos - 1];
     if (std::strchr("[<(\"'=|", l)) return true; // [error] <warn> level=info "level":"debug"
     const size_t after = pos + wlen;
@@ -129,6 +141,10 @@ struct LineClass {
     bool has_field = false;
     size_t level_pos = 0;
     uint32_t keywords = 0;
+    size_t http_pos = SIZE_MAX;   // "HTTP/" (access logs: the status code follows the request)
+    size_t json_level_pos = SIZE_MAX; // "\"level\":" (JSON logs with numeric levels)
+    size_t abbrev_pos = SIZE_MAX; // "ERR]", "[Note]" ...
+    uint32_t abbrev_idx = 0;
 
     Level keyword_level() const noexcept {
         return keywords ? ((keywords & kErrorKeywords) ? Level::Error : Level::Warning) : Level::None;
@@ -160,8 +176,128 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
                 c.keywords |= 1u << idx;
                 break;
             }
+            case Query::kShape:
+                if (idx == 0 && c.http_pos == SIZE_MAX) c.http_pos = rel;
+                if (idx == 1 && c.json_level_pos == SIZE_MAX) c.json_level_pos = rel;
+                if (idx >= 2 && c.abbrev_pos == SIZE_MAX && rel < 64) {
+                    c.abbrev_pos = rel;
+                    c.abbrev_idx = idx - 2;
+                }
+                break;
             default: break;
         }
+    }
+}
+
+// Literals that mark where some formats keep their level (Query::kShape).
+// 0, 1: see LineClass; from 2 on: level abbreviations in brackets
+// (Serilog "[10:00:00 ERR]", MySQL "[Note]"), with their levels below.
+const char* const kShapeLiterals[] = {"HTTP/", "\"level\":", "ERR]", "WRN]", "INF]", "DBG]", "FTL]",
+                                      "VRB]", "TRC]", "CRT]", "NOTE]"};
+constexpr Level kAbbrevLevels[] = {Level::Error, Level::Warning, Level::Info,  Level::Debug, Level::Fatal,
+                                   Level::Trace, Level::Trace,   Level::Fatal, Level::Info};
+static_assert(std::size(kShapeLiterals) == 2 + std::size(kAbbrevLevels), "one level per abbreviation");
+
+inline bool dig(char c) noexcept { return c >= '0' && c <= '9'; }
+
+Level letter_level(char c) noexcept {
+    switch (c) {
+        case 'V': return Level::Trace;
+        case 'D': return Level::Debug;
+        case 'I': return Level::Info;
+        case 'W': return Level::Warning;
+        case 'E': return Level::Error;
+        case 'F': case 'A': return Level::Fatal;
+        default: return Level::None;
+    }
+}
+
+// Levels that are given by where they are in the line rather than by a
+// level word: the letter of glog/klog ("E0501 10:00:00.123 ...") and of
+// Android logcat ("05-01 10:00:00.123  1234  1234 E Tag: ..."), the
+// priority of syslog ("<11>..."), the status of an access log line
+// ("GET / HTTP/1.1" 500), numeric JSON levels ("level":50, pino/bunyan),
+// .NET console ("fail: ..."), and abbreviations in brackets ("[10:00:00 ERR]"
+// Serilog, "[Note]" MySQL). The letters of glog and logcat take precedence
+// over level words further on (they are the format's own level field); the
+// rest only apply to lines without a level word.
+void shape_level(const char* p, size_t len, LineClass& c) noexcept {
+    auto set = [&](Level l, size_t pos) {
+        c.level = l;
+        c.has_field = true;
+        c.level_pos = pos;
+    };
+    if (len > 15 && dig(p[1]) && dig(p[2]) && dig(p[3]) && dig(p[4]) && p[5] == ' ' && dig(p[6]) && p[8] == ':' &&
+        (p[0] == 'I' || p[0] == 'W' || p[0] == 'E' || p[0] == 'F')) {
+        set(letter_level(p[0]), 0);
+        return;
+    }
+    if (len > 22 && p[2] == '-' && p[5] == ' ' && p[8] == ':' && p[11] == ':' && dig(p[0]) && dig(p[3]) && dig(p[6])) {
+        // logcat threadtime: date, time, pid, tid, level letter
+        size_t i = 14;
+        if (i < len && p[i] == '.') ++i;
+        while (i < len && dig(p[i])) ++i;
+        int cols = 0;
+        while (cols < 2) {
+            const size_t b = i;
+            while (i < len && p[i] == ' ') ++i;
+            if (i == b) break;
+            const size_t d = i;
+            while (i < len && dig(p[i])) ++i;
+            if (i == d) break;
+            ++cols;
+        }
+        if (cols == 2 && i + 2 < len && p[i] == ' ') {
+            while (i < len && p[i] == ' ') ++i;
+            if (i + 1 < len && p[i + 1] == ' ' && letter_level(p[i]) != Level::None) {
+                set(letter_level(p[i]), i);
+                return;
+            }
+        }
+    }
+    if (c.has_field) return;
+    if (len > 5 && p[4] == ':' && p[5] == ' ') {
+        if (std::memcmp(p, "fail", 4) == 0) return set(Level::Error, 0);
+        if (std::memcmp(p, "dbug", 4) == 0) return set(Level::Debug, 0);
+        if (std::memcmp(p, "trce", 4) == 0) return set(Level::Trace, 0);
+    }
+    if (c.http_pos != SIZE_MAX) {
+        // "HTTP/1.1" 500 ...
+        size_t i = c.http_pos + 5;
+        while (i < len && (dig(p[i]) || p[i] == '.')) ++i;
+        if (i + 5 < len && p[i] == '"' && p[i + 1] == ' ' && dig(p[i + 2]) && dig(p[i + 3]) && dig(p[i + 4]) &&
+            (i + 5 == len || p[i + 5] == ' ')) {
+            const char s = p[i + 2];
+            return set(s == '5' ? Level::Error : s == '4' ? Level::Warning : Level::Info, 0);
+        }
+    }
+    if (c.json_level_pos != SIZE_MAX) {
+        size_t i = c.json_level_pos + 8;
+        while (i < len && p[i] == ' ') ++i;
+        if (i + 1 < len && dig(p[i]) && dig(p[i + 1]) && (i + 2 == len || !dig(p[i + 2]))) {
+            const int v = (p[i] - '0') * 10 + (p[i + 1] - '0');
+            return set(v >= 60 ? Level::Fatal : v >= 50 ? Level::Error : v >= 40 ? Level::Warning
+                       : v >= 30 ? Level::Info : v >= 20 ? Level::Debug : Level::Trace, 0);
+        }
+    }
+    if (len > 3 && p[0] == '<' && dig(p[1])) {
+        // syslog priority: facility * 8 + severity
+        size_t i = 1;
+        int v = 0;
+        while (i < len && i < 4 && dig(p[i])) v = v * 10 + (p[i++] - '0');
+        if (i < len && p[i] == '>' && v <= 191) {
+            const int sev = v % 8;
+            const Level l = sev <= 2 ? Level::Fatal : sev == 3 ? Level::Error : sev == 4 ? Level::Warning
+                            : sev == 7 ? Level::Debug : Level::Info;
+            // Many programs log everything as "notice"/"info": there the
+            // words of the message say more.
+            if (sev <= 4 || !c.keywords) return set(l, 0);
+        }
+    }
+    // [10:00:00 ERR], [ERR], [Note]
+    if (c.abbrev_pos != SIZE_MAX) {
+        const size_t b = c.abbrev_pos;
+        if (b > 0 && (p[b - 1] == '[' || p[b - 1] == ' ')) return set(kAbbrevLevels[c.abbrev_idx], b);
     }
 }
 
@@ -216,6 +352,7 @@ Query::Query(Options o) : opt_(std::move(o)) {
     std::vector<Literal> stats, anchors, excludes;
     for (size_t i = 0; i < std::size(kLevelWords); ++i) stats.push_back({kLevelWords[i].word, false, tag(kLevelWord, i)});
     for (size_t i = 0; i < std::size(kKeywords); ++i) stats.push_back({kKeywords[i].text, false, tag(kKeyword, i)});
+    for (size_t i = 0; i < std::size(kShapeLiterals); ++i) stats.push_back({kShapeLiterals[i], i == 0, tag(kShape, i)});
     for (size_t i = 0; i < opt_.search.size(); ++i) {
         anchors.push_back({opt_.search[i], smart_sensitive(opt_.search[i], opt_.case_mode, false), tag(kSearch, i)});
     }
@@ -315,6 +452,7 @@ std::vector<std::pair<size_t, size_t>> Highlighter::spans(const char* p, size_t 
 ChunkInspector::ChunkInspector(const Query& q, uint64_t file_size)
     : q_(q), file_size_(file_size), year_(q.options().default_year) {
     r_.enabled = true;
+    r_.pos_unit = position_unit(file_size);
 }
 
 ChunkInspector::~ChunkInspector() = default;
@@ -359,6 +497,7 @@ void ChunkInspector::feed(const char* p, size_t n, uint64_t file_off) {
 }
 
 void ChunkInspector::finish() {
+    r_.open_last_line = carry_active_ || utf16_line_open_;
     if (carry_active_) {
         carry_active_ = false;
         uint64_t full = carry_len_;
@@ -375,6 +514,7 @@ void ChunkInspector::finish() {
         if (!carry_.empty() && carry_.back() == '\r') carry_.pop_back();
         standalone_line(carry_.data(), carry_.size(), carry_off_, carry_.size());
     }
+    r_.end_entry = entry_;
 }
 
 void ChunkInspector::seed(const char* p, size_t n, bool starts_at_line) {
@@ -522,11 +662,12 @@ void ChunkInspector::sparse_line(const char* p, size_t len, uint64_t file_off, u
     if (!text_selected(p, len, hits, nhits, hit_base, &excluded) || excluded) return;
     r_.selected++;
     // Level and time are only needed for lines that are kept (-c: none).
-    if (r_.matches.size() >= q_.options().max_stored) return;
+    if (!wants_store()) return;
     line_hits_.clear();
     q_.level_matcher().find(p, len, line_hits_);
     LineClass c;
     classify(q_.level_matcher().literals(), p, len, line_hits_.data(), line_hits_.size(), 0, c);
+    shape_level(p, len, c);
     const Level level = c.has_field ? c.level : c.keyword_level();
     const int64_t t = q_.options().match_times ? parse_line_time(p, len, year_) : kNoTime;
     store(line_no, file_off, full_len, level, static_cast<uint8_t>(kMatchHasSearchHit | (c.keywords ? kMatchHasKeyword : 0)), t);
@@ -579,9 +720,14 @@ bool ChunkInspector::text_selected(const char* p, size_t len, const Hit* hits, s
     return true;
 }
 
+bool ChunkInspector::wants_store() const noexcept {
+    if (sink_) return sunk_ < q_.options().max_stored;
+    return r_.matches.size() < q_.options().max_stored && !(stop_ && stop_->load(std::memory_order_relaxed));
+}
+
 void ChunkInspector::store(uint64_t line, uint64_t file_off, uint64_t full_len, Level level, uint8_t flags,
                            int64_t time) {
-    if (r_.matches.size() >= q_.options().max_stored) return;
+    if (!wants_store()) return;
     Match m;
     m.line = line;
     m.offset = file_off;
@@ -589,6 +735,11 @@ void ChunkInspector::store(uint64_t line, uint64_t file_off, uint64_t full_len, 
     m.length = static_cast<uint32_t>(std::min<uint64_t>(full_len, UINT32_MAX));
     m.level = level;
     m.flags = flags;
+    if (sink_) {
+        ++sunk_;
+        sink_->match(m);
+        return;
+    }
     r_.matches.push_back(m);
 }
 
@@ -598,6 +749,7 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
     const Options& opt = q_.options();
     LineClass c;
     if (nhits) classify(q_.matcher().literals(), p, len, hits, nhits, hit_base, c);
+    shape_level(p, len, c);
     const Level kw_level = c.keyword_level();
 
     // Does the line continue the entry above (stack trace, wrapped message)?
@@ -639,9 +791,9 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
         entry_.time = t;
         if (t == kNoTime && q_.needs_times()) t = entry_.last_time; // unstructured line: time of the line above
         if (level >= Level::Warning) {
-            const size_t b = file_size_ ? static_cast<size_t>(file_off * kHistogramBuckets / file_size_) : 0;
-            auto& hist = level >= Level::Error ? r_.hist_errors : r_.hist_warnings;
-            hist[std::min<size_t>(b, kHistogramBuckets - 1)]++;
+            const uint64_t b = file_off / r_.pos_unit;
+            auto& hist = level >= Level::Error ? r_.pos_errors : r_.pos_warnings;
+            hist[static_cast<size_t>(std::min<uint64_t>(b, kPositionBuckets - 1))]++;
             if (opt.timeline) count_time(t, level);
             if (opt.groups) add_group(p, len, c.has_field ? c.level_pos : 0, level, file_off);
         }
@@ -765,60 +917,228 @@ void ChunkInspector::add_group(const char* p, size_t len, size_t from, Level lev
 }
 
 Result ChunkInspector::merge(std::vector<Result>&& chunks, uint64_t max_stored, size_t keep_groups) {
-    Result out;
-    out.enabled = true;
-    std::unordered_map<std::string, size_t> group_at;
-    for (const Result& c : chunks) out.time_unit = std::max(out.time_unit, c.time_unit);
-    std::unordered_map<int64_t, size_t> time_at;
-    for (Result& c : chunks) {
-        const uint64_t base = out.lines;
-        out.lines += c.lines;
-        for (int i = 0; i < kLevelCount; ++i) out.level_lines[i] += c.level_lines[i];
-        out.continuation_lines += c.continuation_lines;
-        out.lines_with_level_field += c.lines_with_level_field;
-        for (int i = 0; i < kKeywordCount; ++i) out.keyword_lines[i] += c.keyword_lines[i];
-        out.selected += c.selected;
-        for (const Match& m : c.matches) {
-            if (out.matches.size() >= max_stored) break;
-            out.matches.push_back(m);
-            out.matches.back().line += base;
+    ResultMerger m(max_stored);
+    for (Result& c : chunks) m.add(std::move(c));
+    return m.finish(keep_groups);
+}
+
+// ===========================================================================
+// Position histogram
+// ===========================================================================
+
+uint64_t position_unit(uint64_t file_size) noexcept {
+    uint64_t u = 1;
+    while (u < (1ull << 62) && (file_size + u - 1) / u > static_cast<uint64_t>(kPositionBuckets)) u <<= 1;
+    return u;
+}
+
+namespace {
+
+// Makes the buckets `unit` bytes wide (a multiple of the current width).
+void coarsen_positions(Result& r, uint64_t unit) {
+    if (unit <= r.pos_unit) return;
+    const uint64_t f = unit / r.pos_unit;
+    std::array<uint32_t, kPositionBuckets> e{}, w{};
+    for (size_t i = 0; i < static_cast<size_t>(kPositionBuckets); ++i) {
+        const size_t j = static_cast<size_t>(std::min<uint64_t>(i / f, kPositionBuckets - 1));
+        e[j] += r.pos_errors[i];
+        w[j] += r.pos_warnings[i];
+    }
+    r.pos_errors = e;
+    r.pos_warnings = w;
+    r.pos_unit = unit;
+}
+
+} // namespace
+
+PositionHistogram position_histogram(const Result& r, uint64_t file_size) {
+    PositionHistogram h;
+    if (file_size == 0) return h;
+    const double col = static_cast<double>(file_size) / kHistogramBuckets;
+    // A stored bucket that spans several columns gives each its share of
+    // the lines, by overlap; what is left after rounding down goes to the
+    // columns with the largest remainders. So the counts stay whole lines
+    // (a single line is one bar, where most of its bucket is), and the
+    // total stays exact.
+    auto spread = [&](uint32_t count, int c0, int c1, const double* share, std::array<uint32_t, kHistogramBuckets>& out) {
+        if (!count) return;
+        if (c0 == c1) {
+            out[static_cast<size_t>(c0)] += count;
+            return;
         }
-        out.grouped_lines += c.grouped_lines;
-        for (Group& g : c.groups) {
-            auto it = group_at.find(g.pattern);
-            if (it != group_at.end()) {
-                Group& o = out.groups[it->second];
-                o.count += g.count;
-                if (g.level > o.level) o.level = g.level;
-                continue; // `o` came from an earlier chunk: its first occurrence stays
+        uint32_t given = 0;
+        double rest[8] = {};
+        const int n = c1 - c0 + 1;
+        for (int k = 0; k < n; ++k) {
+            const double x = count * share[k];
+            const auto whole = static_cast<uint32_t>(x);
+            out[static_cast<size_t>(c0 + k)] += whole;
+            given += whole;
+            rest[k] = x - whole;
+        }
+        for (; given < count; ++given) {
+            int best = 0;
+            for (int k = 1; k < n; ++k) {
+                if (rest[k] > rest[best]) best = k;
             }
-            g.first_line += base;
-            group_at.emplace(g.pattern, out.groups.size());
-            out.groups.push_back(std::move(g));
+            out[static_cast<size_t>(c0 + best)]++;
+            rest[best] = -1;
         }
-        for (int i = 0; i < kHistogramBuckets; ++i) {
-            out.hist_errors[i] += c.hist_errors[i];
-            out.hist_warnings[i] += c.hist_warnings[i];
+    };
+    for (size_t i = 0; i < static_cast<size_t>(kPositionBuckets); ++i) {
+        if (!r.pos_errors[i] && !r.pos_warnings[i]) continue;
+        const double a = static_cast<double>(i) * static_cast<double>(r.pos_unit);
+        if (a >= static_cast<double>(file_size)) {
+            // only possible if the file shrank: put it in the last column
+            h.errors[kHistogramBuckets - 1] += r.pos_errors[i];
+            h.warnings[kHistogramBuckets - 1] += r.pos_warnings[i];
+            continue;
         }
-        if (c.time_first != kNoTime && (out.time_first == kNoTime || c.time_first < out.time_first)) out.time_first = c.time_first;
-        if (c.time_last != kNoTime && (out.time_last == kNoTime || c.time_last > out.time_last)) out.time_last = c.time_last;
-        const int64_t u = out.time_unit;
-        for (const TimeCount& x : c.time_counts) {
-            const int64_t b = (x.t >= 0 ? x.t / u : (x.t - u + 1) / u) * u;
-            auto it = time_at.find(b);
-            if (it == time_at.end()) {
-                time_at.emplace(b, out.time_counts.size());
-                out.time_counts.push_back({b, x.errors, x.warnings});
-            } else {
-                out.time_counts[it->second].errors += x.errors;
-                out.time_counts[it->second].warnings += x.warnings;
+        const double b = std::min(a + static_cast<double>(r.pos_unit), static_cast<double>(file_size));
+        const int c0 = std::min(kHistogramBuckets - 1, static_cast<int>(a / col));
+        // Tiny files: a bucket can span more columns than `share` holds;
+        // it then counts in its first ones (a file of a few lines).
+        const int c1 = std::min({kHistogramBuckets - 1, static_cast<int>((b - 1e-9) / col), c0 + 7});
+        double share[8] = {};
+        for (int c = c0; c <= c1; ++c) {
+            const double lo = std::max(a, c * col), hi = std::min(b, (c + 1) * col);
+            share[c - c0] = std::max(0.0, hi - lo) / (b - a);
+        }
+        spread(r.pos_errors[i], c0, c1, share, h.errors);
+        spread(r.pos_warnings[i], c0, c1, share, h.warnings);
+    }
+    return h;
+}
+
+// ===========================================================================
+// ResultMerger
+// ===========================================================================
+
+ResultMerger::ResultMerger(uint64_t max_stored, MatchSink* sink) : max_stored_(max_stored), sink_(sink) {
+    acc_.enabled = true;
+}
+
+void ResultMerger::start_from(Result&& base) {
+    acc_ = std::move(base);
+    acc_.enabled = true;
+    any_ = true;
+    group_at_.clear();
+    for (size_t i = 0; i < acc_.groups.size(); ++i) group_at_.emplace(acc_.groups[i].pattern, i);
+    time_at_.clear();
+    for (size_t i = 0; i < acc_.time_counts.size(); ++i) time_at_.emplace(acc_.time_counts[i].t, i);
+}
+
+void ResultMerger::set_time_unit(int64_t unit) {
+    if (unit <= acc_.time_unit) return;
+    acc_.time_unit = unit;
+    std::vector<TimeCount> old;
+    old.swap(acc_.time_counts);
+    time_at_.clear();
+    for (const TimeCount& x : old) add_time(x);
+}
+
+void ResultMerger::add_time(const TimeCount& x) {
+    const int64_t u = acc_.time_unit;
+    const int64_t b = (x.t >= 0 ? x.t / u : (x.t - u + 1) / u) * u;
+    auto it = time_at_.find(b);
+    if (it == time_at_.end()) {
+        time_at_.emplace(b, acc_.time_counts.size());
+        acc_.time_counts.push_back({b, x.errors, x.warnings});
+    } else {
+        acc_.time_counts[it->second].errors += x.errors;
+        acc_.time_counts[it->second].warnings += x.warnings;
+    }
+}
+
+void ResultMerger::add(Result&& c) {
+    if (!any_) {
+        // The first part: positions and time unit as it has them.
+        acc_.pos_unit = c.pos_unit;
+        acc_.time_unit = c.time_unit;
+        any_ = true;
+    }
+    const uint64_t base = acc_.lines;
+    acc_.lines += c.lines;
+    for (int i = 0; i < kLevelCount; ++i) acc_.level_lines[i] += c.level_lines[i];
+    acc_.continuation_lines += c.continuation_lines;
+    acc_.lines_with_level_field += c.lines_with_level_field;
+    for (int i = 0; i < kKeywordCount; ++i) acc_.keyword_lines[i] += c.keyword_lines[i];
+    acc_.selected += c.selected;
+
+    if (sink_) {
+        for (Match m : c.matches) {
+            if (sunk_ >= max_stored_) break;
+            m.line += base;
+            sink_->match(m);
+            ++sunk_;
+        }
+    } else if (acc_.matches.size() < max_stored_ && !c.matches.empty()) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(c.matches.size(), max_stored_ - acc_.matches.size()));
+        if (acc_.matches.empty() && base == 0 && take == c.matches.size()) {
+            acc_.matches = std::move(c.matches); // the first part: no copy
+        } else {
+            const size_t from = acc_.matches.size();
+            // Grow by doubling, but never past max_stored: a full list is
+            // not twice its size.
+            if (from + take > acc_.matches.capacity()) {
+                const uint64_t want = std::max<uint64_t>(from + take, 2 * static_cast<uint64_t>(acc_.matches.capacity()));
+                acc_.matches.reserve(static_cast<size_t>(std::min<uint64_t>(want, max_stored_)));
             }
+            acc_.matches.insert(acc_.matches.end(), c.matches.begin(), c.matches.begin() + static_cast<long>(take));
+            for (size_t i = from; i < acc_.matches.size(); ++i) acc_.matches[i].line += base;
         }
     }
-    std::sort(out.time_counts.begin(), out.time_counts.end(), [](const TimeCount& a, const TimeCount& b) { return a.t < b.t; });
-    std::stable_sort(out.groups.begin(), out.groups.end(),
+    std::vector<Match>().swap(c.matches); // free it now, not when the caller drops `c`
+
+    acc_.grouped_lines += c.grouped_lines;
+    for (Group& g : c.groups) {
+        auto it = group_at_.find(g.pattern);
+        if (it != group_at_.end()) {
+            Group& o = acc_.groups[it->second];
+            o.count += g.count;
+            if (g.level > o.level) o.level = g.level;
+            continue; // `o` came from an earlier part: its first occurrence stays
+        }
+        if (acc_.groups.size() >= kMaxGroupsMerged) continue;
+        g.first_line += base;
+        group_at_.emplace(g.pattern, acc_.groups.size());
+        acc_.groups.push_back(std::move(g));
+    }
+
+    if (c.pos_unit > acc_.pos_unit) coarsen_positions(acc_, c.pos_unit);
+    else if (c.pos_unit < acc_.pos_unit) coarsen_positions(c, acc_.pos_unit);
+    for (size_t i = 0; i < static_cast<size_t>(kPositionBuckets); ++i) {
+        acc_.pos_errors[i] += c.pos_errors[i];
+        acc_.pos_warnings[i] += c.pos_warnings[i];
+    }
+
+    if (c.time_first != kNoTime && (acc_.time_first == kNoTime || c.time_first < acc_.time_first)) acc_.time_first = c.time_first;
+    if (c.time_last != kNoTime && (acc_.time_last == kNoTime || c.time_last > acc_.time_last)) acc_.time_last = c.time_last;
+    set_time_unit(c.time_unit);
+    for (const TimeCount& x : c.time_counts) add_time(x);
+    while (acc_.time_counts.size() > kMaxTimeBuckets) {
+        const int64_t u = acc_.time_unit;
+        set_time_unit(u == 60000 ? 3600000 : u == 3600000 ? 86400000 : u * 30);
+    }
+
+    if (c.enabled && (c.lines || c.open_last_line)) {
+        acc_.end_entry = c.end_entry;
+        acc_.open_last_line = c.open_last_line;
+    }
+}
+
+Result ResultMerger::finish(size_t keep_groups) {
+    std::sort(acc_.time_counts.begin(), acc_.time_counts.end(),
+              [](const TimeCount& a, const TimeCount& b) { return a.t < b.t; });
+    std::stable_sort(acc_.groups.begin(), acc_.groups.end(),
                      [](const Group& a, const Group& b) { return a.count > b.count; });
-    if (out.groups.size() > keep_groups) out.groups.resize(keep_groups);
+    if (acc_.groups.size() > keep_groups) acc_.groups.resize(keep_groups);
+    group_at_.clear();
+    time_at_.clear();
+    any_ = false;
+    Result out = std::move(acc_);
+    acc_ = Result();
+    acc_.enabled = true;
     return out;
 }
 

@@ -124,6 +124,17 @@ target_link_libraries(fastlog_inspect_tests PRIVATE fastlog_core)
 add_test(NAME inspect_tests COMMAND fastlog_inspect_tests)
 
 # Regex, timestamps, fields, globs, gzip, multi-line entries, fast search path
+add_executable(fastlog_format_tests tests/test_formats.cpp)
+target_link_libraries(fastlog_format_tests PRIVATE fastlog_core)
+add_test(NAME format_tests COMMAND fastlog_format_tests)
+
+add_executable(fastlog_gui_live_tests tests/test_gui_live.cpp)
+target_link_libraries(fastlog_gui_live_tests PRIVATE fastlog_gui)
+add_test(NAME gui_live_tests COMMAND fastlog_gui_live_tests)
+add_executable(fastlog_robust_tests tests/test_robust.cpp)
+target_link_libraries(fastlog_robust_tests PRIVATE fastlog_gui)
+add_test(NAME robust_tests COMMAND fastlog_robust_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+
 add_executable(fastlog_feature_tests tests/test_features.cpp)
 target_link_libraries(fastlog_feature_tests PRIVATE fastlog_core)
 add_test(NAME feature_tests COMMAND fastlog_feature_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")

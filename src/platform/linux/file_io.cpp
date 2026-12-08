@@ -82,6 +82,17 @@ uint64_t InputFile::refresh_size() noexcept {
     return size_;
 }
 
+std::pair<uint64_t, uint64_t> InputFile::identity() const noexcept {
+    struct stat st;
+    if (native_ < 0 || fstat(static_cast<int>(native_), &st) != 0) return {0, 0};
+    return {static_cast<uint64_t>(st.st_dev) + 1, static_cast<uint64_t>(st.st_ino)};
+}
+
+std::filesystem::path InputFile::current_path() const {
+    if (native_ < 0) return {};
+    return std::filesystem::path("/proc/self/fd") / std::to_string(native_);
+}
+
 bool OutputFile::create(const std::filesystem::path& path) {
     close();
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
