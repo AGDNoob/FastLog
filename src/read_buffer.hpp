@@ -7,13 +7,9 @@
 
 namespace fastlog {
 
-// Thread-local, reused read buffer of platform::kReadBlockBytes: no
-// allocation per file, which matters for directory scans with thousands of
-// small files. 64-byte aligned.
-//
-// Rule for callers: don't hold on to its contents across a
-// ThreadPool::parallel_for call -- the calling thread helps run queued
-// tasks while it waits, and those tasks use this same buffer.
+// thread local, no allocation per file. 64-byte aligned.
+// don't hold on to it across parallel_for, the caller runs tasks while waiting
+// and they use the same buffer
 inline char* thread_read_buffer() {
     struct Deleter {
         void operator()(char* p) const { ::operator delete[](p, std::align_val_t{64}); }

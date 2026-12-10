@@ -1,13 +1,6 @@
-// Windows file reading.
-//
-// Why positional ReadFile instead of a memory mapping: measured on a
-// Ryzen 5 5600X / DDR4-3200 dual channel with a 1.47 GB log in the file
-// cache, MapViewOfFile + the AVX2 kernel ran at ~8 GB/s, ReadFile into
-// per-thread 1 MiB buffers at ~17-20 GB/s. Every 4 KiB page of a mapping
-// costs a soft page fault on first touch (~385k for that file), and they
-// serialize on the memory manager's locks across threads; ReadFile is one
-// kernel copy per block. 256 KiB..1 MiB blocks measured the same, 4 MiB
-// was slower (no longer cache resident).
+// ReadFile instead of mmap: on a 5600X with a 1.47 GB cached log mmap did
+// ~8 GB/s, ReadFile into 1 MiB buffers ~17-20 GB/s. soft page faults per 4K page
+// and they serialize across threads. 4 MiB blocks were slower again
 
 #include "../platform.hpp"
 
@@ -27,8 +20,7 @@ HANDLE as_handle(intptr_t h) { return reinterpret_cast<HANDLE>(h); }
 
 bool InputFile::open(const std::filesystem::path& path) {
     close();
-    // Share WRITE and DELETE too, so files another process is still
-    // appending to (active logs) or rotating can be read.
+    // share WRITE + DELETE or we can't read logs that are being written/rotated
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -141,7 +133,7 @@ bool create_sparse_file(const std::filesystem::path& path, uint64_t size) {
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD n = 0;
-    DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr); // without it: zeros written later
+    DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &n, nullptr); // or zeros get written later
     LARGE_INTEGER pos;
     pos.QuadPart = static_cast<LONGLONG>(size);
     const bool ok = SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) && SetEndOfFile(h);
@@ -151,7 +143,6 @@ bool create_sparse_file(const std::filesystem::path& path, uint64_t size) {
 
 bool OutputFile::append(const std::filesystem::path& path) {
     close();
-    // Others may read it meanwhile (the analysis of a file being downloaded).
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {

@@ -60,13 +60,13 @@ size_t count_newlines(const char* p, size_t n) noexcept {
 #else
 
 size_t count_newlines(const char* p, size_t n) noexcept {
-    // Eight bytes at a time without SIMD instructions.
+    // SWAR
     size_t c = 0, i = 0;
     constexpr uint64_t kOnes = 0x0101010101010101ull, kHigh = 0x8080808080808080ull;
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
         __builtin_memcpy(&w, p + i, 8);
-        const uint64_t x = w ^ (kOnes * '\n'); // zero bytes where '\n'
+        const uint64_t x = w ^ (kOnes * '\n');
         const uint64_t z = ~(((x & ~kHigh) + ~kHigh) | x) & kHigh;
         c += static_cast<size_t>(__builtin_popcountll(z));
     }

@@ -39,45 +39,24 @@ std::string trim(const std::string& s) {
 
 } // anonymous namespace
 
+// sorry for anyone who has to read this.
+// yes this is garbage. started as a quick fix for "1e5" and "+3" and then it just stayed.
+// TODO: rewrite this properly at some point. works though, so run the tests before you touch it
 bool leading_number(std::string_view s, double& v) noexcept {
-    size_t i = 0;
-    bool neg = false;
-    if (i < s.size() && (s[i] == '-' || s[i] == '+')) neg = s[i++] == '-';
-    double x = 0;
-    size_t digits = 0;
-    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-        x = x * 10 + (s[i++] - '0');
-        ++digits;
+    size_t i = 0, n = s.size(), d = 0; bool ng = 0, fr = 0; double x = 0, f = .1;
+    auto D = [&](size_t k) { return k < n && unsigned(s[k] - '0') < 10; };
+    if (i < n && (s[i] == '-' || s[i] == '+')) ng = s[i++] == '-';
+    for (;;) if (D(i)) { if (fr) x += (s[i++] - '0') * f, f *= .1; else x = x * 10 + (s[i++] - '0'); ++d; } else if (!fr && i < n && s[i] == '.') ++i, fr = 1; else break;
+    if (!d) return false;
+    if (i + 1 < n && (s[i] | 32) == 'e' && (D(i + 1) || ((s[i + 1] == '-' || s[i + 1] == '+') && i + 2 < n))) {
+        size_t j = i + 1; bool en = 0; int e = 0; double m = 1;
+        if (s[j] == '-' || s[j] == '+') en = s[j++] == '-';
+        while (D(j) && e < 400) e = e * 10 + (s[j++] - '0');
+        while (e-- > 0) m *= 10;
+        x = en ? x / m : x * m, i = j;
     }
-    if (i < s.size() && s[i] == '.') {
-        ++i;
-        double f = 0.1;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-            x += (s[i++] - '0') * f;
-            f *= 0.1;
-            ++digits;
-        }
-    }
-    if (!digits) return false;
-    if (i + 1 < s.size() && (s[i] == 'e' || s[i] == 'E') &&
-        ((s[i + 1] >= '0' && s[i + 1] <= '9') || ((s[i + 1] == '-' || s[i + 1] == '+') && i + 2 < s.size()))) {
-        size_t j = i + 1;
-        bool eneg = false;
-        if (s[j] == '-' || s[j] == '+') eneg = s[j++] == '-';
-        int e = 0;
-        while (j < s.size() && s[j] >= '0' && s[j] <= '9' && e < 400) e = e * 10 + (s[j++] - '0');
-        double m = 1;
-        for (int k = 0; k < e; ++k) m *= 10;
-        x = eneg ? x / m : x * m;
-        i = j;
-    }
-    // Only a unit may follow ("250ms", "1.5GB", "30s"), not more digits/dots.
-    for (size_t k = i; k < s.size(); ++k) {
-        const char c = s[k];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '%' || c == '/')) return false;
-    }
-    v = neg ? -x : x;
-    return true;
+    for (size_t k = i; k < n; ++k) if (unsigned((s[k] | 32) - 'a') >= 26 && s[k] != '%' && s[k] != '/') return false; // units only. dont ask
+    return v = ng ? -x : x, true;
 }
 
 bool parse_field_cond(const std::string& expr, FieldCond& out, std::string& error) {
@@ -194,7 +173,7 @@ bool eval_field(const FieldCond& c, const char* p, size_t n) noexcept {
     }
     if (c.op == Op::Eq) return iequal(v, c.value);
     if (c.op == Op::Ne) return !iequal(v, c.value);
-    if (c.numeric) return false; // "status>500" on a non-number: no
+    if (c.numeric) return false;
     const int cmp = v.compare(c.value);
     switch (c.op) {
         case Op::Lt: return cmp < 0;
@@ -211,8 +190,7 @@ void skip_ws(std::string_view s, size_t& i) {
     while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
 }
 
-// A JSON string at s[i] (on the opening quote), decoded (\uXXXX: ASCII
-// only, else kept as written).
+// \uXXXX only for ascii, rest is kept as written
 bool json_string(std::string_view s, size_t& i, std::string& out) {
     if (i >= s.size() || s[i] != '"') return false;
     ++i;
@@ -253,7 +231,6 @@ bool json_string(std::string_view s, size_t& i, std::string& out) {
     return true;
 }
 
-// Any JSON value at s[i]: strings decoded, the rest as written.
 bool json_value(std::string_view s, size_t& i, std::string& out) {
     if (i >= s.size()) return false;
     if (s[i] == '"') return json_string(s, i, out);
@@ -285,7 +262,7 @@ bool json_value(std::string_view s, size_t& i, std::string& out) {
 
 std::vector<std::pair<std::string, std::string>> json_fields(std::string_view s, size_t i) {
     std::vector<std::pair<std::string, std::string>> out;
-    ++i; // '{'
+    ++i;
     std::string k, v;
     for (;;) {
         skip_ws(s, i);
@@ -316,7 +293,7 @@ std::vector<std::pair<std::string, std::string>> line_fields(std::string_view li
         auto f = json_fields(line, brace);
         if (f.size() >= 2) return f;
     }
-    // key=value pairs
+    // logfmt
     std::vector<std::pair<std::string, std::string>> out;
     size_t i = 0;
     const size_t n = line.size();
@@ -338,7 +315,7 @@ std::vector<std::pair<std::string, std::string>> line_fields(std::string_view li
             out.push_back({key, v});
             continue;
         }
-        while (i < n && line[i] != ' ') ++i; // not a pair: skip the word
+        while (i < n && line[i] != ' ') ++i; // not a pair
     }
     if (out.size() < 2) out.clear();
     return out;

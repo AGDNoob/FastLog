@@ -1,5 +1,6 @@
 #include "gzip.hpp"
 #include "../platform/platform.hpp"
+#include "temp_files.hpp"
 
 #include <cstring>
 #include <vector>
@@ -8,7 +9,7 @@ namespace fastlog::io {
 
 namespace {
 
-// ---- CRC-32 (slicing by 8) -------------------------------------------------
+// crc32, slicing by 8
 
 struct CrcTables {
     uint32_t t[8][256];
@@ -32,7 +33,7 @@ uint32_t crc32_update(uint32_t crc, const unsigned char* p, size_t n) {
         uint32_t a, b;
         std::memcpy(&a, p, 4);
         std::memcpy(&b, p + 4, 4);
-        a ^= crc; // little-endian
+        a ^= crc; // little endian
         crc = t[7][a & 0xFF] ^ t[6][(a >> 8) & 0xFF] ^ t[5][(a >> 16) & 0xFF] ^ t[4][a >> 24] ^ t[3][b & 0xFF] ^
               t[2][(b >> 8) & 0xFF] ^ t[1][(b >> 16) & 0xFF] ^ t[0][b >> 24];
         p += 8;
@@ -41,8 +42,6 @@ uint32_t crc32_update(uint32_t crc, const unsigned char* p, size_t n) {
     while (n--) crc = t[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8);
     return ~crc;
 }
-
-// ---- I/O ends ----------------------------------------------------------------
 
 struct Source {
     virtual ~Source() = default;
@@ -62,9 +61,23 @@ struct FileSource : Source {
         return got;
     }
 };
+// checks free space every 64 MB, stops before kMinFreeBytes
 struct FileSink : Sink {
     platform::OutputFile f;
-    bool write(const unsigned char* p, size_t n) override { return f.write(reinterpret_cast<const char*>(p), n); }
+    std::filesystem::path dir;
+    uint64_t since_check = 0;
+    bool disk_full = false;
+    bool write(const unsigned char* p, size_t n) override {
+        since_check += n;
+        if (since_check >= (64u << 20)) {
+            since_check = 0;
+            if (platform::free_space(dir) < kMinFreeBytes + (64u << 20)) {
+                disk_full = true;
+                return false;
+            }
+        }
+        return f.write(reinterpret_cast<const char*>(p), n);
+    }
 };
 struct MemSource : Source {
     const unsigned char* p;
@@ -86,7 +99,7 @@ struct MemSink : Sink {
     }
 };
 
-// ---- inflate -------------------------------------------------------------------
+// inflate
 
 constexpr int kFastBits = 10;
 constexpr size_t kWindow = 32768;
@@ -95,7 +108,7 @@ constexpr size_t kOutBuf = 4u << 20;
 struct Huffman {
     uint16_t count[16];
     uint16_t symbol[320];
-    uint16_t fast[1 << kFastBits]; // (length << 9) | symbol; 0 = longer code
+    uint16_t fast[1 << kFastBits]; // (len << 9) | sym, 0 = longer code
 };
 
 bool build(Huffman& h, const uint8_t* lens, int n) {
@@ -150,7 +163,7 @@ public:
             const int id1 = byte(), id2 = byte();
             if (bad_ || id1 != 0x1F || id2 != 0x8B) {
                 if (first) return fail(err, "not a gzip file");
-                break; // padding or junk after the last member: ignore
+                break; // junk after the last member, ignore
             }
             if (byte() != 8) return fail(err, "unknown compression method");
             const int flg = byte();
@@ -256,8 +269,7 @@ private:
         return -1;
     }
 
-    // Writes out what hasn't been written yet; keeps the last `keep` bytes
-    // as the window for back references.
+    // keeps the last `keep` bytes as the window
     bool flush(size_t keep) {
         const size_t n = out_len_ - flushed_;
         if (n) {
@@ -418,6 +430,11 @@ bool gunzip_file(const std::filesystem::path& in, const std::filesystem::path& o
         return false;
     }
     FileSink dst;
+    dst.dir = out.parent_path();
+    if (platform::free_space(dst.dir) < kMinFreeBytes + (64u << 20)) {
+        error = "not enough free disk space to decompress it";
+        return false;
+    }
     if (!dst.f.create(platform::native_path(out))) {
         error = "cannot create a temporary file: " + dst.f.describe_error();
         return false;
@@ -425,6 +442,7 @@ bool gunzip_file(const std::filesystem::path& in, const std::filesystem::path& o
     Gunzip g(src, dst);
     uint64_t total = 0;
     const bool ok = g.run(error, total);
+    if (dst.disk_full) error = "stopped decompressing: the disk would be full (less than 1 GB left)";
     if (!dst.f.close() && ok) {
         error = "cannot write a temporary file: " + dst.f.describe_error();
         return false;

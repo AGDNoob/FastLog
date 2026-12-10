@@ -1,39 +1,29 @@
 #pragma once
 
-// Everything that differs between operating systems lives behind this
-// header. Each platform has its own implementation directory, chosen by
-// CMakeLists.txt at configure time:
-//
-//   src/platform/windows/   Win32 API (ReadFile, FindFirstFileExW, ...)
-//   src/platform/linux/     POSIX/Linux (pread, openat/readdir, ...)
-//
-// The rest of the code base (kernels, analyzer, thread pool, CLI) is
-// shared and contains no OS-specific code.
+// everything OS specific goes behind this header. windows/ and linux/ get
+// picked by cmake, nothing else in the tree should have #ifdef _WIN32
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace fastlog {
 
-struct InputEntry; // analyzer.hpp
+struct InputEntry;
 
 namespace platform {
 
-// Size of the per-thread read buffer used for all file reading (see
-// read_buffer.hpp). Chosen per platform from measurements -- see the
-// comment next to each definition.
+// per-thread read buffer size, see the definitions
 extern const size_t kReadBlockBytes;
 
-// Read-only file with positional reads. Not copyable. Positional reads on
-// one InputFile from several threads are NOT guaranteed to run in
-// parallel (on Windows a synchronous handle serializes its I/O), so
-// parallel readers each open their own InputFile.
+// NOT safe to share between threads for parallel reads (sync handle on
+// windows serializes everything), open one per reader
 class InputFile {
 public:
     InputFile() = default;
@@ -41,26 +31,18 @@ public:
     InputFile(const InputFile&) = delete;
     InputFile& operator=(const InputFile&) = delete;
 
-    // Opens for reading, sharing read/write/delete with other processes so
-    // logs that are still being written (or rotated) can be read.
+    // shares read/write/delete so logs being written/rotated still open
     bool open(const std::filesystem::path& path);
     uint64_t size() const noexcept { return size_; }
 
-    // Reads up to `len` bytes at `offset`; returns the number read. Fewer
-    // than `len` only at end of file (it shrank) or on error (error() is
-    // then non-zero) -- never a crash, unlike a memory mapping of a file
-    // that gets truncated underneath us.
+    // short read only at EOF (shrank) or error. this is why we don't mmap
     size_t read_at(uint64_t offset, char* buf, size_t len) noexcept;
 
-    // Size on disk now (the file may have grown since open); size() is
-    // updated too. Used to follow growing logs.
     uint64_t refresh_size() noexcept;
 
-    // Which file this is (volume and file index, device and inode), to tell
-    // whether a path still names the file that is open. {0, 0} if unknown.
+    // {0,0} if unknown
     std::pair<uint64_t, uint64_t> identity() const noexcept;
-    // A path that opens this same file now, also after it was renamed (log
-    // rotation); empty if there is none.
+    // finds the file again after a rename (rotation), empty if gone
     std::filesystem::path current_path() const;
 
     unsigned long error() const noexcept { return error_; }
@@ -68,12 +50,11 @@ public:
     void close() noexcept;
 
 private:
-    intptr_t native_ = -1; // HANDLE or file descriptor
+    intptr_t native_ = -1; // HANDLE or fd
     uint64_t size_ = 0;
     unsigned long error_ = 0;
 };
 
-// Write-only file (decompressed .gz input, exports). Not copyable.
 class OutputFile {
 public:
     OutputFile() = default;
@@ -81,8 +62,8 @@ public:
     OutputFile(const OutputFile&) = delete;
     OutputFile& operator=(const OutputFile&) = delete;
 
-    bool create(const std::filesystem::path& path); // creates or truncates
-    bool append(const std::filesystem::path& path); // opens for writing at the end (creates it if needed)
+    bool create(const std::filesystem::path& path);
+    bool append(const std::filesystem::path& path);
     bool write(const char* p, size_t n) noexcept;
     bool close() noexcept; // false if a write failed
     std::string describe_error() const;
@@ -92,87 +73,90 @@ private:
     unsigned long error_ = 0;
 };
 
-// Creates (or truncates) a file of `size` bytes that takes no space on disk
-// (a sparse file of zeros).
+// sparse, takes no disk space
 bool create_sparse_file(const std::filesystem::path& path, uint64_t size);
 
-// A new, unique file name in the system's temp directory ("fastlog-...").
 std::filesystem::path make_temp_path(const std::string& suffix);
 
 void sleep_ms(unsigned ms);
 
-// Lists the text files under `dir` (see is_text_file_name). Display names
-// are paths relative to `dir`, prefixed with `display_prefix`. Never
-// follows directory symlinks/junctions (they can loop); unreadable
-// subdirectories are skipped.
+// never follows dir symlinks/junctions (loops)
 std::vector<InputEntry> list_directory(const std::filesystem::path& dir, bool recursive,
                                        const std::string& display_prefix);
 
-// Path in the form the OS APIs above need. Windows: absolute, normalized,
-// "\\?\"-prefixed, so paths longer than MAX_PATH work. Linux: unchanged.
+// windows: \\?\ prefixed so long paths work. linux: as is
 std::filesystem::path native_path(const std::filesystem::path& p);
 
-// Process setup (Windows: console output in UTF-8).
 void init_console();
 
-// True if standard output is a terminal that understands ANSI color codes
-// (Windows: turns on VT processing for the console).
+// windows: turns on VT processing
 bool stdout_supports_color();
 
-// Command line arguments (without the program name) as UTF-8. Windows:
-// from the wide command line, since argv is limited to the ANSI code page.
+// windows: from the wide command line, argv is ANSI only
 std::vector<std::string> utf8_args(int argc, char* argv[]);
 
-// Latest released version on GitHub ("1.2.3", without a leading "v").
-// false + a reason (no connection, no release yet, rate limit, ...) if it
-// can't be found out. Gives up after about 10 seconds.
+// gives up after ~10s
 bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error);
 
-// ---- Other programs, standard input, the terminal (process.cpp) ----------
+// process.cpp
 
 struct ProcessSpec {
-    std::vector<std::string> args; // args[0]: the program, a full path (see find_program)
-    std::vector<std::pair<std::string, std::string>> env; // set in its environment, besides ours
-    std::string input; // written to its standard input, which is then closed
+    std::vector<std::string> args; // full path
+    std::vector<std::pair<std::string, std::string>> env;
+    std::string input; // closed after writing
 };
 
-// Runs a program and waits until it ends. Its standard output is handed to
-// `on_output` piece by piece (on this thread); if that returns false, or
-// `cancel` becomes true, the program is stopped. `errors` gets the end of
-// its error output. Returns its exit code; -1 if it couldn't be started
-// (`errors` says why) or was stopped. The program gets no console window.
+// blocks until it exits. on_output returning false or cancel kills it.
+// -1 = couldn't start (see errors) or killed. no console window on windows
 int run_process(const ProcessSpec& spec, const std::function<bool(const char*, size_t)>& on_output,
                 std::string& errors, const std::atomic<bool>* cancel = nullptr);
 
-// Full path of a program by name ("curl", "sftp"). Windows looks in
-// System32 and System32\OpenSSH first (both come with Windows 10 and 11),
-// then in PATH; Linux searches PATH. Empty if it isn't installed.
+// long running child we talk to over stdin/stdout (ssh to the agent).
+// stderr is read on its own thread, last 64K kept
+class Process {
+public:
+    Process();
+    ~Process(); // kills it if still running
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
+
+    bool start(const ProcessSpec& spec, std::string& error,
+               std::function<void(const char*, size_t)> on_stderr = {});
+    bool write(const char* p, size_t n); // false once it's gone
+    void close_input();
+    size_t read(char* buf, size_t n); // blocks, 0 at the end
+    void kill();
+    int wait(); // -1 if killed or never ran
+    std::string errors() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// UINT64_MAX if unknown
+uint64_t free_space(const std::filesystem::path& path);
+
+// windows checks System32 and System32\OpenSSH before PATH
 std::filesystem::path find_program(const std::string& name);
 
-// Path of the running program.
 std::filesystem::path self_path();
 
 bool stdin_is_terminal();
 bool stderr_is_terminal();
-// Reads standard input (binary). 0 at its end or on an error.
 size_t read_stdin(char* buf, size_t n);
-// Asks for a password on the terminal without showing it, also when
-// standard input and output are redirected. false if there is no terminal.
+// no echo, also with redirected stdin/stdout. false if no terminal
 bool read_password(const std::string& prompt, std::string& password);
-// Writes to standard output directly (also works in the window program).
+// works in the GUI exe too
 void write_stdout(const std::string& s);
 
-// After catch_interrupt(), Ctrl+C (and SIGTERM) only sets a flag that
-// interrupted() returns, so the program can end normally (and remove its
-// temporary files).
+// ctrl+c / SIGTERM just set a flag so we can clean up temp files
 void catch_interrupt();
 bool interrupted();
 
 } // namespace platform
 
-// Shared helper used by both platforms' directory listing: which file
-// names count as text files (by extension; extension-less names and
-// dotfiles count too). Defined in analyzer.cpp.
+// defined in analyzer.cpp
 bool is_text_file_name(const std::string& filename_utf8);
 
 } // namespace fastlog

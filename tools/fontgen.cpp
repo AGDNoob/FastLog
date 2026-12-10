@@ -1,10 +1,6 @@
-// Generates src/gui/font_data.inc: anti-aliased glyph bitmaps of the DejaVu
-// fonts (see third_party/dejavu/LICENSE) for the GUI, so the program needs no
-// font files or font library at run time, on any OS.
-//
-// Windows-only tool (uses GDI to rasterize); the generated file is checked
-// in, so normal builds -- including Linux -- never run this.
-//
+// generates src/gui/font_data.inc (DejaVu, see third_party/dejavu/LICENSE).
+// windows only because GDI does the rasterizing. output is checked in, so you
+// only need this when the fonts change:
 //   g++ -O2 -std=c++17 tools/fontgen.cpp -o fontgen.exe -lgdi32
 //   fontgen.exe C:\Windows\Fonts src\gui\font_data.inc
 
@@ -27,27 +23,26 @@ struct Role {
     const wchar_t* face;
     int weight;
     int base_px;
-    uint32_t max_cp; // glyphs above this are left out (U+FFFD is always included)
+    uint32_t max_cp; // U+FFFD always included
 };
 
-// Base sizes at 100% scaling (96 dpi). Must match gui/font.hpp's FontRole.
+// 96 dpi sizes, keep in sync with FontRole
 const Role kRoles[] = {
-    {"Sans", L"DejaVuSans.ttf", L"DejaVu Sans", FW_NORMAL, 13, 0xFFFF},         // UI text, file names
-    {"SansBold", L"DejaVuSans-Bold.ttf", L"DejaVu Sans", FW_BOLD, 13, 0x17F},   // headings
+    {"Sans", L"DejaVuSans.ttf", L"DejaVu Sans", FW_NORMAL, 13, 0xFFFF}, // UI
+    {"SansBold", L"DejaVuSans-Bold.ttf", L"DejaVu Sans", FW_BOLD, 13, 0x17F}, // headings
     {"Mono", L"DejaVuSansMono.ttf", L"DejaVu Sans Mono", FW_NORMAL, 13, 0xFFFF}, // log lines
-    {"Title", L"DejaVuSans-Bold.ttf", L"DejaVu Sans", FW_BOLD, 18, 0x7E},       // big numbers
+    {"Title", L"DejaVuSans-Bold.ttf", L"DejaVu Sans", FW_BOLD, 18, 0x7E}, // big numbers
 };
 
-// Display scales an atlas is made for (100%, 125%, 150%, 200%).
 const int kScalePercent[] = {100, 125, 150, 200};
 
 std::vector<uint32_t> code_points() {
     std::vector<uint32_t> cps;
     for (uint32_t c = 0x20; c <= 0x7E; ++c) cps.push_back(c);
-    for (uint32_t c = 0xA0; c <= 0x17F; ++c) cps.push_back(c);           // Latin-1, Latin Extended-A
-    for (uint32_t c = 0x391; c <= 0x3C9; ++c) cps.push_back(c);          // Greek
+    for (uint32_t c = 0xA0; c <= 0x17F; ++c) cps.push_back(c); // latin-1 + extended-A
+    for (uint32_t c = 0x391; c <= 0x3C9; ++c) cps.push_back(c); // greek
     cps.push_back(0x401);
-    for (uint32_t c = 0x410; c <= 0x44F; ++c) cps.push_back(c);          // Cyrillic
+    for (uint32_t c = 0x410; c <= 0x44F; ++c) cps.push_back(c); // cyrillic
     cps.push_back(0x451);
     for (uint32_t c : {0x2013u, 0x2014u, 0x2018u, 0x2019u, 0x201Cu, 0x201Du, 0x2022u, 0x2026u, 0x20ACu,
                        0x2190u, 0x2191u, 0x2192u, 0x2193u, 0x2212u, 0x2248u, 0x2260u, 0x2264u, 0x2265u,
@@ -61,8 +56,8 @@ std::vector<uint32_t> code_points() {
 
 struct Glyph {
     uint32_t cp;
-    int x0, y0, w, h, adv; // y0: top of the bitmap relative to the baseline (negative = above)
-    std::vector<uint8_t> alpha; // w*h, 0..255
+    int x0, y0, w, h, adv; // y0 relative to the baseline, negative = above
+    std::vector<uint8_t> alpha;
 };
 
 } // namespace
@@ -94,7 +89,7 @@ int main(int argc, char** argv) {
     HDC dc = CreateCompatibleDC(nullptr);
     const MAT2 identity = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
     const std::vector<uint32_t> cps = code_points();
-    std::string index; // the table of atlases, written last
+    std::string index; // written last
     int atlas_no = 0;
     size_t total_bytes = 0;
 
@@ -120,7 +115,7 @@ int main(int argc, char** argv) {
                 Glyph g;
                 g.cp = cp;
                 g.adv = gm.gmCellIncX;
-                if (size == 0) { // blank (space)
+                if (size == 0) { // space
                     g.x0 = g.y0 = g.w = g.h = 0;
                 } else {
                     std::vector<uint8_t> buf(size);
@@ -143,7 +138,7 @@ int main(int argc, char** argv) {
             SelectObject(dc, old);
             DeleteObject(font);
 
-            // Pixel data: 4 bits per pixel, rounded.
+            // 4 bits per pixel
             std::vector<uint8_t> data;
             std::vector<uint32_t> offsets;
             for (const Glyph& g : glyphs) {
@@ -155,8 +150,7 @@ int main(int argc, char** argv) {
                     data.push_back(static_cast<uint8_t>(a | (b << 4)));
                 }
             }
-            // Run-length coding of the many all-0 / all-15 byte runs: a 0x00
-            // or 0xFF byte is followed by how many more of it follow (0-255).
+            // RLE for the 0x00 / 0xFF runs: byte + repeat count
             std::vector<uint8_t> packed;
             for (size_t i = 0; i < data.size();) {
                 const uint8_t b = data[i];

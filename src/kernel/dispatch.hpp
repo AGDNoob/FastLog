@@ -15,14 +15,10 @@
 
 namespace fastlog::kernel {
 
-// CPU feature detection, one implementation for every OS: GCC's <cpuid.h>
-// works the same on MinGW and Linux.
-//
-// cpu_supports_sse2/avx2 are deliberately public: tests/test_fastlog.cpp
-// uses them to decide which kernels it can safely run on this machine.
+// <cpuid.h> works the same on mingw and linux
+// public because the tests use them
 
-// Needs its own target("xsave") function: _xgetbv from a non-targeted
-// function fails to compile ("target specific option mismatch").
+// needs target("xsave") or gcc refuses to compile _xgetbv
 #if FASTLOG_X86
 __attribute__((target("xsave")))
 inline unsigned long long read_xcr0() noexcept {
@@ -34,18 +30,14 @@ inline bool cpu_supports_sse2() noexcept {
 #if !FASTLOG_X86
     return false;
 #else
-    // Part of the x86-64 baseline, but checked rather than assumed.
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
     return (d & bit_SSE2) != 0;
 #endif
 }
 
-// CPUID leaf 7 EBX bit 5 only says the CPU implements AVX2, not that
-// the OS saves/restores the YMM registers. Executing AVX2 without OS
-// support raises #UD (crash), not a graceful fallback. Prerequisites per
-// the Intel/AMD manuals: CPUID.1:ECX.OSXSAVE and AVX, and XCR0 bits 1
-// (SSE) + 2 (AVX) set. Checked explicitly on every OS.
+// CPUID only says the CPU can do AVX2, not that the OS saves YMM. without
+// that you get #UD. so check OSXSAVE + XCR0 bits 1 and 2 too
 inline bool cpu_supports_avx2() noexcept {
 #if !FASTLOG_X86
     return false;
@@ -53,8 +45,7 @@ inline bool cpu_supports_avx2() noexcept {
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
     if (!(c & bit_OSXSAVE) || !(c & bit_AVX)) return false;
-    // the AVX2 code is also compiled for POPCNT and BMI1 (every AVX2 CPU
-    // has them, but a virtual machine may hide them)
+    // also compiled for POPCNT/BMI1. every AVX2 cpu has them but VMs like to hide stuff
     if (!(c & bit_POPCNT)) return false;
     if ((read_xcr0() & 0x6) != 0x6) return false;
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
@@ -64,15 +55,8 @@ inline bool cpu_supports_avx2() noexcept {
 
 namespace detail {
 
-// Resolves the fastest kernel this CPU/OS combination can safely execute,
-// or honors an explicit FASTLOG_KERNEL override -- a hidden switch (not a
-// documented CLI flag) that exists so tests can force each kernel path on
-// a single machine (see tests/test_fastlog.cpp) instead of the SSE2 path
-// only ever being exercised on hardware that lacks AVX2, which in
-// practice would mean it never gets tested at all on modern CPUs. An
-// override for a kernel the CPU can't actually run is never honored (it
-// silently falls back to auto-detection) -- this must never be able to
-// select an unsafe kernel.
+// FASTLOG_KERNEL forces a kernel for tests (hidden on purpose). never picks one
+// the CPU can't actually run
 inline Kernel detect_kernel() noexcept {
     if (const char* forced = std::getenv("FASTLOG_KERNEL")) {
         if (std::strcmp(forced, "scalar") == 0) return Kernel::Scalar;
@@ -86,18 +70,12 @@ inline Kernel detect_kernel() noexcept {
 
 } // namespace detail
 
-// Resolved exactly once via a function-local static (thread-safe by
-// the C++11 magic-statics guarantee), not a hand-rolled cache read and
-// written from every worker thread with no synchronization.
+// magic static, resolved once
 inline Kernel active_kernel() noexcept {
     static const Kernel k = detail::detect_kernel();
     return k;
 }
 
-// Single entry point used by the rest of the codebase. Dispatches once
-// per call to whichever kernel active_kernel() resolved to; the cost of
-// that dispatch is negligible next to the O(len) work inside (callers
-// feed it blocks of ~1 MiB). Streaming semantics: see ScanState.
 inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noexcept {
     switch (active_kernel()) {
 #if FASTLOG_X86
@@ -108,7 +86,6 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
     }
 }
 
-// Convenience: scans one complete, self-contained buffer.
 inline ScanResult scan_all(const char* data, size_t len) noexcept {
     ScanResult r;
     ScanState st;

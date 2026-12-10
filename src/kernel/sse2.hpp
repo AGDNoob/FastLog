@@ -17,8 +17,7 @@ inline uint64_t hsum_sse2(__m128i v) noexcept {
            static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(sad, 8)));
 }
 
-// Real function, not a lambda -- see avx2.hpp's detail::flush_accumulators
-// for why.
+// not a lambda, see avx2.hpp
 __attribute__((target("sse2")))
 inline void flush_accumulators(ScanResult& r,
                                 __m128i& acc_comma, __m128i& acc_semi, __m128i& acc_colon, __m128i& acc_eq,
@@ -38,14 +37,8 @@ inline void flush_accumulators(ScanResult& r,
 
 } // namespace detail
 
-// Fused single-pass SSE2 kernel -- fallback for CPUs without AVX2 (every
-// x86-64 CPU has SSE2). Same design as avx2::scan, 16 bytes per block.
-// No POPCNT here (not guaranteed on SSE2-only CPUs); the per-block counts
-// of non-ASCII/continuation bytes are at most 16, so a simple
-// clear-lowest-bit loop is fine and only runs for non-ASCII blocks.
-//
-// Streaming: may be called any number of times with consecutive pieces of
-// one stream and the same `st`; call kernel::finish() after the last one.
+// fallback for CPUs without AVX2, same idea, 16 bytes per block. no POPCNT
+// (not guaranteed on sse2-only cpus), clear-lowest-bit loop is fine for <= 16
 __attribute__((target("sse2")))
 inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noexcept {
     const uint64_t non_ascii_before = r.non_ascii_chars;

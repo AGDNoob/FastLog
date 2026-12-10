@@ -1,12 +1,8 @@
-// Linux file reading: pread into per-thread buffers (see read_buffer.hpp).
-//
-// Measured (WSL2, kernel 6.6, Ryzen 5 5600X, DDR4-3200 dual channel, 1.47 GB
-// log in the page cache, AVX2 kernel, 12 threads):
-//   pread 128 KiB..1 MiB blocks   ~35.5 GB/s   (RAM read limit ~43 GB/s)
-//   pread 4 MiB blocks            ~15 GB/s     (buffers no longer cache resident)
-//   mmap (+MADV_SEQUENTIAL)       ~14 GB/s     (page faults, even with fault-around)
-//   mmap + MAP_POPULATE           ~6 GB/s      (single-threaded populate up front)
-// So pread with 1 MiB blocks, same as on Windows.
+// pread into per-thread buffers. numbers (WSL2, 5600X, 1.47 GB cached, 12 threads):
+//   pread 128K..1M  ~35.5 GB/s
+//   pread 4M        ~15 GB/s
+//   mmap            ~14 GB/s
+//   mmap+POPULATE   ~6 GB/s
 
 #include "../platform.hpp"
 
@@ -43,8 +39,7 @@ bool InputFile::open(const std::filesystem::path& path) {
         return false;
     }
     size_ = static_cast<uint64_t>(st.st_size);
-    // Doubles the kernel's readahead window for this file -- matters when
-    // the file is not cached yet.
+    // bigger readahead, helps when it's not cached yet
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     return true;
 }

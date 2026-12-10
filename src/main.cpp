@@ -1,11 +1,13 @@
-// FastLog command line version.
 
 #include "analyzer.hpp"
 #include "cli/follow.hpp"
 #include "cli/glob.hpp"
+#include "cli/remote.hpp"
+#include "cli/serve.hpp"
 #include "cli/report.hpp"
 #include "inspect/inspector.hpp"
 #include "io/source.hpp"
+#include "io/ssh.hpp"
 #include "platform/platform.hpp"
 #include "pool.hpp"
 
@@ -33,7 +35,7 @@ void print_version() {
               << "https://github.com/" << GITHUB_REPO << "\n";
 }
 
-// "1.10.2" -> {1, 10, 2}; anything after the numbers ("-beta") is ignored.
+// "1.10.2" -> {1,10,2}, "-beta" etc ignored
 std::vector<unsigned> version_numbers(const std::string& v) {
     std::vector<unsigned> out;
     unsigned cur = 0;
@@ -84,6 +86,7 @@ void print_usage(std::ostream& os) {
        << "  input is piped in), or files on other machines:\n"
        << "    https://server/logs/app.log    ftp://user@server/logs/app.log\n"
        << "    sftp://user@server/var/log/app.log   (needs only SFTP, no shell)\n"
+       << "    ssh://user@server/var/log/app.log    (analyzed on the server itself)\n"
        << "  Without options, FastLog prints statistics and the number of errors and\n"
        << "  warnings for each file.\n\n"
        << "Selecting lines (several criteria: a line must meet all of them):\n"
@@ -132,7 +135,11 @@ void print_usage(std::ostream& os) {
        << "      --interval SECS  With -f: how often to look for new lines (default 2)\n"
        << "  A password is asked for when needed (or taken from FASTLOG_PASSWORD; FTP and\n"
        << "  HTTP also read ~/.netrc, SFTP uses your SSH keys). Only new bytes are\n"
-       << "  transferred when following. Uses curl and the OpenSSH sftp client.\n\n"
+       << "  transferred when following. Uses curl and the OpenSSH sftp client.\n"
+       << "  ssh:// runs the same command on the server (Linux, x86-64): FastLog copies\n"
+       << "  its program there once (~/.cache/fastlog, checked by SHA-256) and only the\n"
+       << "  results come back. The server's disk space is checked first.\n"
+       << "      --remove-agent ssh://user@server   Remove that program from the server\n\n"
        << "Files:\n"
        << "      --glob PATTERN   Only files in folders whose name matches PATTERN (* ? [a-z]\n"
        << "                       **); !PATTERN leaves them out. Repeatable.\n"
@@ -149,8 +156,7 @@ void print_usage(std::ostream& os) {
        << "arguments, or (when selecting lines) a file could not be read.\n";
 }
 
-// Upper bound on --threads: without one, `--threads 4000000000` tried to
-// create billions of OS threads.
+// without a cap --threads 4000000000 tried to spawn billions of threads. lol
 constexpr long kMaxThreads = 256;
 
 bool parse_count(const std::string& value, uint64_t& out) {
@@ -166,7 +172,7 @@ bool parse_count(const std::string& value, uint64_t& out) {
 
 bool parse_threads(const std::string& value, unsigned& out) {
     uint64_t v = 0;
-    if (value.size() > 18) { // absurdly large: clamp, don't reject
+    if (value.size() > 18) { // silly big: clamp
         for (char c : value) {
             if (c < '0' || c > '9') return false;
         }
@@ -190,7 +196,6 @@ bool parse_level(std::string v, inspect::Level& out) {
     return true;
 }
 
-// File name filter from --glob options.
 struct GlobFilter {
     std::vector<std::string> include, exclude;
     bool empty() const { return include.empty() && exclude.empty(); }
@@ -229,9 +234,8 @@ bool write_baseline(const std::string& path, const std::vector<FileStats>& files
     return static_cast<bool>(o);
 }
 
-// Short flags without a value may be bundled: "-iw" = "-i -w".
+// "-iw" = "-i -w"
 constexpr const char* kBundleable = "EWsiSwclhvnof";
-// Short options that take a value.
 constexpr const char* kWithValue = "eraxmjABC";
 
 } // anonymous namespace
@@ -240,13 +244,12 @@ int main(int argc, char* argv[]) {
     platform::init_console();
 
     std::vector<std::string> args = platform::utf8_args(argc, argv);
-    // Started by ssh to answer a password prompt (see io/source.hpp).
+    // ssh calling us as askpass
     if (io::askpass_requested()) return io::askpass_main(args, true);
-    // Expand bundled short flags.
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "--") break;
-        // A value attached to a short option: "-C3" = "-C 3", "-eERROR" = "-e ERROR".
+        // "-C3" = "-C 3"
         if (a.size() > 2 && a[0] == '-' && std::strchr(kWithValue, a[1])) {
             const std::string opt = a.substr(0, 2), val = a.substr(2);
             args[i] = opt;
@@ -267,18 +270,20 @@ int main(int argc, char* argv[]) {
     bool recursive = true, show_time = false, summary = false, count = false, files_only = false;
     bool json = false, all_lines = false, only_matching = false, merge = false, follow = false;
     bool no_multiline = false;
+    bool agent = false; // on a server (cli/remote.hpp)
+    bool serve = false; // for the GUI (cli/serve.hpp)
     enum class ColorWhen { Auto, Always, Never } color_when = ColorWhen::Auto;
-    unsigned requested_threads = 0; // 0 = hardware_concurrency()
+    unsigned requested_threads = 0; // 0 = hw concurrency
     uint64_t max_count = UINT64_MAX, top = 10, before = 0, after = 0, tail = 10;
-    std::string since_text, until_text, baseline_in, baseline_out, remote_user;
-    uint64_t interval = 2; // seconds between looks at a remote file (-f)
+    std::string since_text, until_text, baseline_in, baseline_out, remote_user, remove_from;
+    uint64_t interval = 2; // -f on remote files
     bool implicit_stdin = false;
     GlobFilter globs;
     inspect::Options qopt;
     std::vector<std::string> paths;
     bool flags_done = false;
 
-    // Value of an option given as "--opt VALUE", "--opt=VALUE" or "-o VALUE".
+    // --opt VALUE, --opt=VALUE, -o VALUE
     auto value_of = [&](size_t& i, const std::string& name, std::string& out) -> bool {
         const std::string& a = args[i];
         if (a.size() > name.size() && a.compare(0, name.size(), name) == 0 && a[name.size()] == '=') {
@@ -370,7 +375,7 @@ int main(int argc, char* argv[]) {
         } else if (a == "-o" || a == "--only-matching") {
             only_matching = true;
         } else if (a == "-n" || a == "--line-number") {
-            // Line numbers are always printed; accepted for grep habits.
+            // always on anyway, accepted because of grep muscle memory
         } else if (is_opt(a, "-m", "--max-count")) {
             if (!value_of(i, "--max-count", v) || !parse_count(v, max_count)) return fail("-m/--max-count expects a number");
         } else if (a == "-A" || a == "-B" || a == "-C" || a.rfind("--context=", 0) == 0 || a == "--context") {
@@ -387,6 +392,10 @@ int main(int argc, char* argv[]) {
             follow = true;
         } else if (is_opt(a, "--tail", "--tail")) {
             if (!value_of(i, "--tail", v) || !parse_count(v, tail)) return fail("--tail expects a number");
+        } else if (is_opt(a, "--remove-agent", "--remove-agent")) {
+            if (!value_of(i, "--remove-agent", remove_from) || !io::is_ssh_url(remove_from)) {
+                return fail("--remove-agent expects ssh://user@server");
+            }
         } else if (is_opt(a, "--user", "--user")) {
             if (!value_of(i, "--user", remote_user) || remote_user.empty()) return fail("--user expects a name");
         } else if (is_opt(a, "--interval", "--interval")) {
@@ -415,13 +424,35 @@ int main(int argc, char* argv[]) {
             else return fail("--color expects auto, always or never");
         } else if (a == "--no-color") {
             color_when = ColorWhen::Never;
+        } else if (a == "--agent") {
+            agent = true;
+        } else if (a == "--serve") {
+            serve = true;
         } else {
             return fail("unknown option '" + a + "'");
         }
     }
 
+    if (!remove_from.empty()) return cli::remove_agent_main(remove_from, remote_user);
+
+    // ssh:// -> run the whole thing on the server
+    for (const std::string& p : paths) {
+        if (!io::is_ssh_url(p)) continue;
+        if (agent) return fail("ssh:// paths can't be used on the server itself");
+        const bool color = color_when == ColorWhen::Always ||
+                           (color_when == ColorWhen::Auto && !json && !std::getenv("NO_COLOR") &&
+                            platform::stdout_supports_color());
+        return cli::run_on_server(args, remote_user, color);
+    }
+    if (agent) {
+        if (requested_threads == 0) requested_threads = std::max(1u, std::thread::hardware_concurrency() / 2);
+        if (serve) return cli::serve_main(requested_threads);
+        cli::agent_mode_started();
+    } else if (serve) {
+        return fail("--serve is started by the FastLog window on a server");
+    }
+
     if (paths.empty()) {
-        // `command | fastlog -E` reads the piped input.
         if (!platform::stdin_is_terminal()) {
             paths.push_back("-");
             implicit_stdin = true;
@@ -431,7 +462,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // ---- Time range
+    // time range
     const int64_t now = inspect::local_now_ms();
     if (!since_text.empty()) {
         qopt.since = inspect::parse_user_time(since_text, now, false);
@@ -445,7 +476,6 @@ int main(int argc, char* argv[]) {
         return fail("--since is later than --until");
     }
 
-    // ---- Which mode, and what the analysis has to collect
     const bool text_criteria =
         !qopt.search.empty() || !qopt.regex.empty() || !qopt.all_of.empty() || !qopt.where.empty();
     const bool time_filter = qopt.since != inspect::kNoTime || qopt.until != inspect::kNoTime;
@@ -500,15 +530,13 @@ int main(int argc, char* argv[]) {
     qopt.max_stored = cfg.mode == cli::Mode::Lines ? max_count : 0;
     qopt.groups = cfg.mode == cli::Mode::Summary;
     qopt.multiline = !no_multiline;
-    // Counting every line's level is only needed for the statistics and the
-    // summary; a search only looks at the lines it selects (much faster).
+    // per-line level counting is only for stats/summary, search skips it (way faster)
     qopt.line_stats = cfg.mode == cli::Mode::Stats || cfg.mode == cli::Mode::Summary;
     qopt.timeline = cfg.mode == cli::Mode::Summary;
     qopt.match_times = merge || (json && cfg.mode == cli::Mode::Lines);
     const inspect::Query query(qopt);
     if (!query.error().empty()) return fail(query.error());
     cfg.query = &query;
-    // Encoding, line lengths etc. only for the statistics and the summary.
     const bool byte_stats = cfg.mode == cli::Mode::Stats || cfg.mode == cli::Mode::Summary;
 
     unsigned hw_threads = std::thread::hardware_concurrency();
@@ -517,20 +545,17 @@ int main(int argc, char* argv[]) {
 
     const auto t0 = std::chrono::steady_clock::now();
     bool any_failed = false;
-    std::vector<std::shared_ptr<io::Source>> sources; // copies in temporary files; removed at the end
+    std::vector<std::shared_ptr<io::Source>> sources; // temp copies, removed at the end
     cli::Out out(stdout);
 
     try {
-        // ---- Collect every file to analyze. With one path, names are
-        // reported relative to it (or just the file name); with several,
-        // they're prefixed with the path as given, so they stay unique.
+        // one path: names relative to it. several: prefixed so they stay unique
         const bool multi = paths.size() > 1;
         std::vector<InputEntry> entries;
         bool any_directory = false;
         for (const std::string& p : paths) {
             if (io::is_source(p)) {
-                // Standard input or a file on another machine: copied to a
-                // temporary file first (with -f: kept up to date).
+                // stdin/remote -> temp copy first (kept updated with -f)
                 std::string err;
                 auto src = io::Source::open(p, err);
                 if (!src) {
@@ -545,13 +570,12 @@ int main(int argc, char* argv[]) {
                     if (env_pw && *env_pw) {
                         src->set_password(env_pw);
                     } else if (src->kind() == io::Source::Kind::Curl) {
-                        // SFTP asks itself when it needs one (keys may do).
+                        // sftp asks by itself if it needs one, keys might be enough
                         if (platform::read_password("Password for " + src->user() + "@" + src->host() + ": ", pw)) {
                             src->set_password(pw);
                         }
                     }
                 }
-                // A folder or pattern on an SFTP/FTP server: every file in it.
                 std::vector<std::shared_ptr<io::Source>> parts;
                 if (src->is_listing()) {
                     const std::vector<std::string> names = src->list(err);
@@ -574,7 +598,7 @@ int main(int argc, char* argv[]) {
                     parts.push_back(src);
                 }
                 for (auto& part : parts) {
-                    platform::catch_interrupt(); // Ctrl+C: stop the transfer, remove the temporary file
+                    platform::catch_interrupt(); // ctrl+c: stop the transfer, clean up the temp file
                     const bool show = platform::stderr_is_terminal() && part->kind() != io::Source::Kind::Stdin;
                     const auto t_start = std::chrono::steady_clock::now();
                     bool shown = false;
@@ -583,8 +607,7 @@ int main(int argc, char* argv[]) {
                         std::fprintf(stderr, "\r%s: %s received   ", part->name().c_str(), cli::format_bytes(n).c_str());
                         shown = true;
                     };
-                    // Following standard input: whatever comes in the first moment
-                    // counts as already there (for --tail), the rest as new.
+                    // whatever is there in the first moment counts as old (--tail), rest is new
                     const bool ok = part->fetch(err, progress, follow && part->kind() == io::Source::Kind::Stdin ? 300 : 0);
                     if (shown) std::fprintf(stderr, "\r%60s\r", "");
                     if (platform::interrupted()) return 130;
@@ -594,7 +617,7 @@ int main(int argc, char* argv[]) {
                         continue;
                     }
                     if (implicit_stdin && part->size() == 0 && part->ended()) {
-                        print_usage(std::cerr); // nothing was piped in
+                        print_usage(std::cerr); // nothing piped in
                         return 1;
                     }
                     entries.push_back({part->local_path(), part->size(), multi ? part->display() : part->name()});
@@ -626,8 +649,7 @@ int main(int argc, char* argv[]) {
                     entries.push_back(std::move(e));
                 }
             } else {
-                // Explicitly named files are always analyzed, whatever
-                // their name or extension.
+                // named files are always analyzed, whatever the extension
                 uint64_t size = std::filesystem::file_size(path, ec);
                 std::string display;
                 if (multi) {
@@ -661,8 +683,6 @@ int main(int argc, char* argv[]) {
                 }
             }
             out.flush();
-            // Remote files: fetch new bytes every `interval` seconds in the
-            // background; standard input: copy it as it comes.
             for (auto& s : sources) s->start_live(static_cast<unsigned>(interval * 1000));
             platform::catch_interrupt();
             std::vector<std::string> shown_errors(sources.size());
@@ -675,7 +695,7 @@ int main(int argc, char* argv[]) {
                         shown_errors[k] = e;
                     }
                 }
-                // Only standard input can end: then there is nothing more to wait for.
+                // only stdin can end
                 return entries.size() == 1 && sources.size() == 1 &&
                        sources[0]->kind() == io::Source::Kind::Stdin && sources[0]->ended();
             };
@@ -695,10 +715,8 @@ int main(int argc, char* argv[]) {
         };
 
         if (cfg.mode == cli::Mode::Lines && !json && !merge) {
-            // Lines are printed while the files are analyzed, in file order,
-            // instead of being collected first: memory stays small however
-            // many lines are selected. Large files one at a time (each on all
-            // threads), runs of small ones in parallel batches.
+            // print while analyzing instead of collecting, keeps memory flat no matter how
+            // many lines match
             constexpr uint64_t kLargeFile = 4ull * 1024 * 1024;
             constexpr uint64_t kBatchBytes = 64ull * 1024 * 1024;
             constexpr size_t kBatchFiles = 256;
@@ -753,15 +771,14 @@ int main(int argc, char* argv[]) {
 
         auto stats = Analyzer::analyze_files(entries, pool, &query, byte_stats);
 
-        // An unreadable file is reported on stderr and makes the exit code
-        // non-zero, but doesn't hide the other files' results.
+        // unreadable file -> stderr + nonzero exit, but the rest still prints
         uint64_t selected = 0;
         for (const auto& s : stats) {
             if (s.ok()) selected += s.insights.selected;
             else report_error(s);
         }
         if (json) cli::print_json(out, stats, cfg, VERSION);
-        std::vector<FileStats> ok_stats; // moved, not copied: they may hold millions of lines
+        std::vector<FileStats> ok_stats; // can be millions of lines, don't copy
         ok_stats.reserve(stats.size());
         for (auto& s : stats) {
             if (s.ok()) ok_stats.push_back(std::move(s));

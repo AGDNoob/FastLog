@@ -1,4 +1,3 @@
-// Linux process setup, command line, paths and the update check.
 
 #include "../platform.hpp"
 
@@ -11,7 +10,6 @@
 namespace fastlog::platform {
 
 void init_console() {
-    // Terminals are UTF-8 already; nothing to do.
 }
 
 bool stdout_supports_color() {
@@ -29,10 +27,7 @@ std::filesystem::path native_path(const std::filesystem::path& p) {
 }
 
 bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error) {
-    // No HTTP client in the standard library; use curl if it's installed
-    // (it is on practically every distribution). The command is built only
-    // from compile-time constants, never from user input. The HTTP status
-    // comes last, on its own line.
+    // no http in the std lib, use curl. command is constants only
     const std::string cmd = std::string("curl -sSL --max-time 10 -H 'Accept: application/vnd.github+json' "
                                         "-H 'User-Agent: FastLog' -w '\\n%{http_code}' "
                                         "'https://api.github.com/repos/") +

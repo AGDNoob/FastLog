@@ -18,7 +18,6 @@ namespace {
 
 constexpr const char* DELIM_NAMES[] = {"','", "';'", "':'", "'='", "'\\t'", "'|'", "' '"};
 
-// ANSI colors (only used when Config::color is set).
 constexpr const char* kReset = "\x1b[0m";
 constexpr const char* kFileColor = "\x1b[35m";
 constexpr const char* kLineColor = "\x1b[32m";
@@ -53,7 +52,6 @@ std::string pad_right(const std::string& s, size_t w) {
 }
 
 inspect::SourceEncoding source_encoding(const FileStats& s) {
-    // A search skips the encoding check: decide line by line.
     if (!s.byte_stats && s.encoding != FileStats::Encoding::UTF16LE && s.encoding != FileStats::Encoding::UTF16BE) {
         return s.has_bom ? inspect::SourceEncoding::Utf8 : inspect::SourceEncoding::Auto;
     }
@@ -75,10 +73,6 @@ void print_top_delimiters(Out& out, const std::array<uint64_t, 7>& counts) {
     out << "\n";
 }
 
-// ---------------------------------------------------------------------------
-// One printed line
-// ---------------------------------------------------------------------------
-
 void print_prefix(Out& out, const Config& cfg, const std::string& file, uint64_t line_no, char sep, Level level,
                   bool is_match) {
     if (cfg.multi_file) {
@@ -94,8 +88,7 @@ void print_prefix(Out& out, const Config& cfg, const std::string& file, uint64_t
     }
 }
 
-// `hl` (only for matches): highlights the search hits, or with -o prints
-// only them, one per line.
+// hl: highlight search hits, or with -o print only them
 void print_line(Out& out, const Config& cfg, const std::string& file, uint64_t line_no, char sep, Level level,
                 const std::string& text, bool truncated, bool is_match, inspect::Highlighter* hl) {
     if (cfg.only_matching) {
@@ -125,11 +118,7 @@ void print_line(Out& out, const Config& cfg, const std::string& file, uint64_t l
     out << '\n';
 }
 
-// ---------------------------------------------------------------------------
-// JSON
-// ---------------------------------------------------------------------------
-
-// Escapes and also repairs invalid UTF-8 (JSON must be valid UTF-8).
+// also repairs invalid utf-8, json has to be valid
 void json_string(Out& out, std::string_view s) {
     std::string o;
     o.reserve(s.size() + 2);
@@ -155,7 +144,6 @@ void json_string(Out& out, std::string_view s) {
             ++i;
             continue;
         }
-        // Validate one UTF-8 sequence.
         size_t len = c >= 0xF0 && c <= 0xF4 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 && c <= 0xDF ? 2 : 0;
         bool ok = len > 0 && i + len <= s.size();
         for (size_t k = 1; ok && k < len; ++k) ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
@@ -211,10 +199,6 @@ std::string format_bytes(uint64_t bytes) {
     return buf;
 }
 
-// ===========================================================================
-// Statistics (default mode)
-// ===========================================================================
-
 void print_stats(Out& out, const FileStats& s) {
     out << "file=" << s.filename << "\n"
         << "lines=" << format_number(s.stats.lines) << "\n"
@@ -224,9 +208,7 @@ void print_stats(Out& out, const FileStats& s) {
         << "max_line_length=" << format_number(s.stats.max_line_length) << "\n"
         << "encoding=" << s.encoding_str() << "\n"
         << "line_ending=" << s.line_ending_str() << "\n";
-    // Malformed sequences inside a file that otherwise claims Unicode
-    // (UTF-8 BOM, UTF-16) are worth flagging; for plain 8-bit files the
-    // encoding line already says "not UTF-8".
+    // bad sequences only worth flagging if the file claims unicode (BOM / utf-16)
     if (s.stats.invalid_sequences > 0 &&
         (s.has_bom || s.encoding == FileStats::Encoding::UTF16LE || s.encoding == FileStats::Encoding::UTF16BE)) {
         out << "invalid_sequences=" << format_number(s.stats.invalid_sequences) << "\n";
@@ -269,10 +251,6 @@ void print_aggregate(Out& out, const std::vector<FileStats>& files) {
     }
 }
 
-// ===========================================================================
-// Matching lines (with context)
-// ===========================================================================
-
 LinePrinter::LinePrinter(Out& out, const Config& cfg, std::string filename)
     : out_(out), cfg_(cfg), filename_(std::move(filename)) {
     if (cfg.query && cfg.query->has_text_criteria()) hl_ = std::make_unique<inspect::Highlighter>(*cfg.query);
@@ -287,8 +265,8 @@ struct LinePrinter::Batch {
 struct LinePrinter::Workers {
     std::mutex mu;
     std::condition_variable work, done;
-    std::deque<std::shared_ptr<Batch>> todo;    // not started yet
-    std::deque<std::shared_ptr<Batch>> pending; // not written yet, in order
+    std::deque<std::shared_ptr<Batch>> todo;
+    std::deque<std::shared_ptr<Batch>> pending; // in order
     std::vector<std::thread> threads;
     bool stop = false;
 };
@@ -360,8 +338,7 @@ void LinePrinter::submit() {
     write_ready(false);
 }
 
-// Writes the finished batches at the front; waits for them if too many are
-// in flight (memory) or `all`.
+// waits if too many are in flight, or if `all`
 void LinePrinter::write_ready(bool all) {
     if (!workers_) return;
     Workers& w = *workers_;
@@ -400,7 +377,7 @@ void LinePrinter::open(const std::string& path_utf8, inspect::SourceEncoding enc
 
 void LinePrinter::match(const inspect::Match& m) {
     if (failed_ || count_ >= cfg_.max_count) return;
-    if (!cfg_.before && !cfg_.after) { // no context: in batches
+    if (!cfg_.before && !cfg_.after) {
         batch_.push_back(m);
         ++count_;
         if (batch_.size() >= kBatchLines) submit();
@@ -418,7 +395,7 @@ void LinePrinter::finish() {
     if (!batch_.empty()) {
         if (workers_) {
             submit();
-        } else if (!failed_ && rd_) { // a small output: here
+        } else if (!failed_ && rd_) { // small output, just do it here
             Batch b;
             b.matches.swap(batch_);
             format_batch(b, *rd_, hl_.get());
@@ -434,10 +411,9 @@ void LinePrinter::print_pending(uint64_t next_line) {
     if (failed_ || !rd_) return;
     inspect::LineReader& rd = *rd_;
     const inspect::Match& m = pending_;
-    if (m.line <= last_printed_) return; // already printed as context... can't be, but be safe
+    if (m.line <= last_printed_) return; // can't happen, but
     const bool context = cfg_.before || cfg_.after;
 
-    // Lines before the match, back to (not including) the last printed one.
     std::vector<std::pair<uint64_t, uint64_t>> pre; // line, offset
     uint64_t off = m.offset;
     for (unsigned k = 1; k <= cfg_.before; ++k) {
@@ -461,7 +437,6 @@ void LinePrinter::print_pending(uint64_t next_line) {
     print_line(out_, cfg_, filename_, m.line, ':', m.level, t, tr, true, hl_.get());
     last_printed_ = m.line;
 
-    // Lines after, until the next match takes over.
     off = m.offset;
     for (unsigned k = 1; k <= cfg_.after; ++k) {
         if (m.line + k >= next_line) break;
@@ -494,7 +469,7 @@ void print_merged(Out& out, const std::vector<FileStats>& files, const Config& c
         const size_t n = static_cast<size_t>(std::min<uint64_t>(ms.size(), cfg.max_count));
         int64_t last = inspect::kNoTime;
         for (size_t i = 0; i < n; ++i) {
-            // A line without a timestamp stays right after the one above it.
+            // no timestamp: stick to the line above
             if (ms[i].time != inspect::kNoTime) last = ms[i].time;
             items.push_back({last, f, i});
         }
@@ -522,10 +497,6 @@ void print_merged(Out& out, const std::vector<FileStats>& files, const Config& c
     }
 }
 
-// ===========================================================================
-// Summary report
-// ===========================================================================
-
 namespace {
 
 std::string format_duration(int64_t ms) {
@@ -538,7 +509,6 @@ std::string format_duration(int64_t ms) {
 }
 
 void print_histogram(Out& out, const inspect::Result& r, uint64_t file_size, bool color) {
-    // 120 buckets -> 60 columns
     constexpr int kCols = 60;
     std::array<uint64_t, kCols> col{};
     std::array<uint64_t, kCols> err{};
@@ -567,11 +537,9 @@ void print_histogram(Out& out, const inspect::Result& r, uint64_t file_size, boo
     out << "|\n";
 }
 
-// Errors/warnings over the log's time span (when it has timestamps).
 bool print_time_histogram(Out& out, const inspect::Result& r, bool color) {
     if (r.time_counts.empty() || r.time_first == inspect::kNoTime || r.time_last <= r.time_first) return false;
-    // One column covers at least one time bucket; a log spanning fewer than
-    // ten buckets gets the position histogram instead.
+    // fewer than 10 buckets -> position histogram instead
     const int64_t unit = std::max<int64_t>(r.time_unit, 1);
     const int64_t buckets = (r.time_last - r.time_first) / unit + 1;
     if (buckets < 10) return false;
@@ -610,7 +578,6 @@ bool print_time_histogram(Out& out, const inspect::Result& r, bool color) {
     } else {
         out << "   " << a << "  to  " << b << "\n";
     }
-    // The busiest stretch, in words.
     int best = 0;
     for (int c = 1; c < cols; ++c) {
         if (col[c] > col[best]) best = c;
@@ -680,7 +647,7 @@ void print_summary(Out& out, const FileStats& s, const Config& cfg) {
         out << "Most frequent errors and warnings (numbers replaced by #)\n";
         out << (c ? kDim : "") << "  " << pad_left("count", 10) << "  level  " << pad_left("first", 10) << "  pattern"
             << (c ? kReset : "") << "\n";
-        // With a baseline, new kinds are listed first.
+        // with a baseline new kinds go first
         std::vector<const inspect::Group*> list;
         for (const auto& g : r.groups) list.push_back(&g);
         if (cfg.have_baseline) {
@@ -715,7 +682,6 @@ void print_summary_total(Out& out, const std::vector<FileStats>& files) {
         << format_number(lines) << " lines)\n";
     out << "  errors   " << pad_left(format_number(lv[static_cast<int>(Level::Error)] + lv[static_cast<int>(Level::Fatal)]), 14)
         << "\n  warnings " << pad_left(format_number(lv[static_cast<int>(Level::Warning)]), 14) << "\n";
-    // Files with the most errors
     std::vector<std::pair<uint64_t, const FileStats*>> worst;
     for (const auto& f : files) {
         if (f.insights.errors() + f.insights.warnings()) worst.push_back({f.insights.errors() * 1000000 + f.insights.warnings(), &f});
@@ -730,10 +696,6 @@ void print_summary_total(Out& out, const std::vector<FileStats>& files) {
         }
     }
 }
-
-// ===========================================================================
-// JSON
-// ===========================================================================
 
 void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg, const char* version) {
     out << "{\"version\":";
@@ -762,7 +724,7 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
         for (int i = 0; i < inspect::kLevelCount; ++i) total_lv[i] += r.level_lines[i];
 
         out << ",\"bytes\":" << std::to_string(s.total_bytes) << ",\"lines\":" << std::to_string(s.stats.lines);
-        // Without byte statistics (a plain search skips them) these would be zeros.
+        // no byte stats for a plain search, would just be zeros
         if (s.byte_stats) {
             out << ",\"empty_lines\":" << std::to_string(s.stats.empty_lines) << ",\"max_line_length\":"
                 << std::to_string(s.stats.max_line_length) << ",\"avg_line_length\":" << fixed(s.avg_line_length(), 2)
@@ -780,7 +742,7 @@ void print_json(Out& out, const std::vector<FileStats>& files, const Config& cfg
                 out << ",\"last_time\":";
                 json_string(out, inspect::format_time(r.time_last, true));
             }
-            // A search only looks at the lines it selects: no level counts then.
+            // search doesn't count levels
             if (levels) {
                 out << ",\"errors\":" << std::to_string(r.errors()) << ",\"warnings\":" << std::to_string(r.warnings())
                     << ",\"continuation_lines\":" << std::to_string(r.continuation_lines) << ",\"levels\":{";

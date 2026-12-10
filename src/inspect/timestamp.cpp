@@ -10,7 +10,6 @@ namespace {
 
 inline bool dig(char c) noexcept { return c >= '0' && c <= '9'; }
 
-// Reads exactly `w` digits at p[i].
 inline bool num(const char* p, size_t n, size_t& i, int w, int& v) noexcept {
     if (i + static_cast<size_t>(w) > n) return false;
     int x = 0;
@@ -24,7 +23,6 @@ inline bool num(const char* p, size_t n, size_t& i, int w, int& v) noexcept {
     return true;
 }
 
-// 1 or 2 digits.
 inline bool num12(const char* p, size_t n, size_t& i, int& v) noexcept {
     if (i >= n || !dig(p[i])) return false;
     v = p[i++] - '0';
@@ -53,7 +51,7 @@ int64_t make(int y, int mo, int d, int h, int mi, int s, int ms) noexcept {
            ms;
 }
 
-// "hh:mm[:ss[.fff]]" at p[i]; seconds and fraction optional.
+// hh:mm[:ss[.fff]]
 bool clock(const char* p, size_t n, size_t& i, int& h, int& mi, int& s, int& ms, bool need_seconds) noexcept {
     s = ms = 0;
     if (!num(p, n, i, 2, h) || i >= n || p[i] != ':') return false;
@@ -83,7 +81,6 @@ bool clock(const char* p, size_t n, size_t& i, int& h, int& mi, int& s, int& ms,
 
 inline bool end_ok(const char* p, size_t n, size_t i) noexcept { return i >= n || !dig(p[i]); }
 
-// 2026-12-07[T ]10:15:30.123 / 2026/12/07 10:15
 int64_t iso(const char* p, size_t n, size_t i) noexcept {
     int y, mo, d, h = 0, mi = 0, s = 0, ms = 0;
     if (!num(p, n, i, 4, y) || i >= n || (p[i] != '-' && p[i] != '/')) return kNoTime;
@@ -102,8 +99,7 @@ int64_t iso(const char* p, size_t n, size_t i) noexcept {
     return make(y, mo, d, h, mi, s, ms);
 }
 
-// 07/Dec/2026:10:15:30 (Apache), 07-Dec-2026 10:15:30 (PHP, Tomcat),
-// 07 Dec 2026 10:15:30 (RFC 2822)
+// apache 07/Dec/2026:10:15:30, php/tomcat 07-Dec-2026, rfc 2822
 int64_t apache(const char* p, size_t n, size_t i) noexcept {
     int d, y, h, mi, s, ms;
     if (!num12(p, n, i, d) || i >= n || (p[i] != '/' && p[i] != '-' && p[i] != ' ')) return kNoTime;
@@ -119,7 +115,7 @@ int64_t apache(const char* p, size_t n, size_t i) noexcept {
     return make(y, mo, d, h, mi, s, ms);
 }
 
-// 12-07 10:15:30.123 (Android logcat; only at the start of a line)
+// logcat, start of line only
 int64_t month_day(const char* p, size_t n, int year) noexcept {
     size_t i = 0;
     int mo, d, h, mi, s, ms;
@@ -131,7 +127,6 @@ int64_t month_day(const char* p, size_t n, int year) noexcept {
     return make(year, mo, d, h, mi, s, ms);
 }
 
-// 07.12.2026 10:15[:30]
 int64_t dotted(const char* p, size_t n, size_t i) noexcept {
     int d, mo, y, h = 0, mi = 0, s = 0, ms = 0;
     if (!num12(p, n, i, d) || i >= n || p[i] != '.') return kNoTime;
@@ -149,7 +144,7 @@ int64_t dotted(const char* p, size_t n, size_t i) noexcept {
     return make(y, mo, d, h, mi, s, ms);
 }
 
-// 081109 203615 (HDFS)
+// HDFS
 int64_t compact(const char* p, size_t n, size_t i) noexcept {
     int yy, mo, d, h, mi, s;
     if (!num(p, n, i, 2, yy) || !num(p, n, i, 2, mo) || !num(p, n, i, 2, d)) return kNoTime;
@@ -161,7 +156,7 @@ int64_t compact(const char* p, size_t n, size_t i) noexcept {
     return make(y, mo, d, h, mi, s, 0);
 }
 
-// Dec  7 10:15:30 (syslog)
+// syslog
 int64_t syslog(const char* p, size_t n, size_t i, int year) noexcept {
     const int mo = month_of(p, n, i);
     if (!mo) return kNoTime;
@@ -172,7 +167,7 @@ int64_t syslog(const char* p, size_t n, size_t i, int year) noexcept {
     if (!num12(p, n, i, d) || i >= n || p[i] != ' ') return kNoTime;
     ++i;
     if (!clock(p, n, i, h, mi, s, ms, true)) return kNoTime;
-    // "Wed May 01 10:00:00 2024" (ctime, Apache error log): the year follows.
+    // ctime, year comes last
     int y;
     size_t j = i + 1;
     if (i < n && p[i] == ' ' && num(p, n, j, 4, y) && end_ok(p, n, j) && y >= 1970) year = y;
@@ -180,7 +175,7 @@ int64_t syslog(const char* p, size_t n, size_t i, int year) noexcept {
     return make(year, mo, d, h, mi, s, ms);
 }
 
-// I1207 10:15:30.123456 (glog)
+// glog
 int64_t glog(const char* p, size_t n, int year) noexcept {
     if (n < 15 || !std::strchr("IWEF", p[0])) return kNoTime;
     size_t i = 1;
@@ -191,8 +186,7 @@ int64_t glog(const char* p, size_t n, int year) noexcept {
     return make(year, mo, d, h, mi, s, ms);
 }
 
-// 10:15:30[.123] with no date (logback's default pattern): a time on day 0
-// (1970-01-01), which format_time() prints without a date.
+// logback default, no date -> day 0
 int64_t day_time(const char* p, size_t n, size_t i) noexcept {
     int h, mi, s, ms;
     if (!clock(p, n, i, h, mi, s, ms, true) || !valid(1970, 1, 1, h, mi, s)) return kNoTime;
@@ -200,7 +194,7 @@ int64_t day_time(const char* p, size_t n, size_t i) noexcept {
     return make(1970, 1, 1, h, mi, s, ms);
 }
 
-// 10 digits (seconds) or 13 (milliseconds), 2000..2100.
+// 2000..2100 only, otherwise every number is a timestamp
 int64_t epoch(const char* p, size_t n, size_t i) noexcept {
     size_t j = i;
     int64_t v = 0;
@@ -219,7 +213,7 @@ int64_t epoch(const char* p, size_t n, size_t i) noexcept {
     return kNoTime;
 }
 
-} // anonymous namespace
+}
 
 int64_t days_from_civil(int y, unsigned m, unsigned d) noexcept {
     y -= m <= 2;
@@ -246,7 +240,7 @@ int64_t parse_line_time(const char* p, size_t n, int default_year) noexcept {
         const char c = p[i];
         bool boundary = i == 0 || !(dig(p[i - 1]) || ((p[i - 1] | 0x20) >= 'a' && (p[i - 1] | 0x20) <= 'z'));
         if (!boundary && p[i - 1] == 'm') {
-            // right after a color code: "\x1b[2m2026-12-07 ..."
+            // color code in front
             for (size_t k = i - 1; k > 0 && i - k < 8; --k) {
                 if (p[k - 1] == '\x1b' && p[k] == '[') {
                     boundary = true;
@@ -287,7 +281,7 @@ bool starts_like_time(const char* p, size_t n) noexcept {
 
 int64_t local_now_ms() noexcept {
     const std::time_t t = std::time(nullptr);
-    const std::tm* tm = std::localtime(&t); // called once, at startup
+    const std::tm* tm = std::localtime(&t);
     if (!tm) return static_cast<int64_t>(t) * 1000;
     return make(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec, 0);
 }
@@ -301,10 +295,13 @@ int current_year() noexcept {
 int64_t parse_user_time(const std::string& s, int64_t now_ms, bool end_of_range) noexcept {
     if (s.empty()) return kNoTime;
     if (s == "now") return now_ms;
-    if (s[0] == '-' && s.size() >= 3) { // -30m, -2h, -1d, -45s
+    if (s[0] == '-' && s.size() >= 3) { // -30m -2h -1d -45s
         int64_t v = 0;
         size_t i = 1;
-        while (i < s.size() && dig(s[i])) v = v * 10 + (s[i++] - '0');
+        while (i < s.size() && dig(s[i])) {
+            v = v * 10 + (s[i++] - '0');
+            if (v > 1000000000) return kNoTime; // nobody needs more, and no overflow
+        }
         if (i + 1 != s.size() || i == 1) return kNoTime;
         const int64_t unit = s[i] == 's' ? 1000 : s[i] == 'm' ? 60000 : s[i] == 'h' ? 3600000 : s[i] == 'd' ? kMsPerDay : 0;
         if (!unit) return kNoTime;
@@ -312,7 +309,7 @@ int64_t parse_user_time(const std::string& s, int64_t now_ms, bool end_of_range)
     }
     const char* p = s.c_str();
     const size_t n = s.size();
-    // "10:15[:30]": today
+    // today
     if (n >= 5 && dig(p[0]) && dig(p[1]) && p[2] == ':') {
         size_t i = 0;
         int h, mi, sec, ms;
@@ -324,15 +321,15 @@ int64_t parse_user_time(const std::string& s, int64_t now_ms, bool end_of_range)
     if (t == kNoTime) t = dotted(p, n, 0);
     if (t == kNoTime) return kNoTime;
     if (end_of_range) {
-        if (n == 10) t += kMsPerDay - 1;          // a whole day
-        else if (n == 16) t += 59999;             // a whole minute
+        if (n == 10) t += kMsPerDay - 1; // whole day
+        else if (n == 16) t += 59999; // whole minute
     }
     return t;
 }
 
 std::string format_time(int64_t ms, bool with_ms) {
     if (ms == kNoTime) return "";
-    if (is_time_of_day(ms)) { // a log with times but no dates
+    if (is_time_of_day(ms)) { // no dates
         char buf[24];
         const int h = static_cast<int>(ms / 3600000), mi = static_cast<int>(ms / 60000 % 60),
                   s = static_cast<int>(ms / 1000 % 60);
@@ -342,7 +339,7 @@ std::string format_time(int64_t ms, bool with_ms) {
     }
     int64_t days = ms >= 0 ? ms / kMsPerDay : (ms - kMsPerDay + 1) / kMsPerDay;
     int64_t rem = ms - days * kMsPerDay;
-    // civil_from_days
+    // civil_from_days (H. Hinnant)
     days += 719468;
     const int64_t era = (days >= 0 ? days : days - 146096) / 146097;
     const unsigned doe = static_cast<unsigned>(days - era * 146097);

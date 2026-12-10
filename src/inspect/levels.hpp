@@ -1,12 +1,10 @@
 #pragma once
 
-// Log levels and issue keywords: the vocabulary the inspector looks for.
-
 #include <cstdint>
 
 namespace fastlog::inspect {
 
-// Ordered by severity, so "level >= Level::Warning" means "warning or worse".
+// sorted by severity, level >= Warning means warning or worse
 enum class Level : uint8_t { None = 0, Trace, Debug, Info, Warning, Error, Fatal };
 constexpr int kLevelCount = 7;
 
@@ -22,12 +20,8 @@ constexpr const char* level_name(Level l) noexcept {
     }
 }
 
-// Words that name a log level, matched case-insensitively as whole words in
-// the first kLevelWindow bytes of a line. Whether a match really is the
-// line's level field (and not just a word in the message) is decided by
-// is_level_token() in inspector.cpp: upper case ("ERROR"), or set apart
-// like a field ("[error]", "level=error", "\"level\":\"error\"", " error: ",
-// a column followed by several spaces).
+// whole words, case-insensitive, first kLevelWindow bytes only. whether it's
+// really the level field is is_level_token()'s job
 struct LevelWord {
     const char* word;
     Level level;
@@ -42,27 +36,23 @@ constexpr LevelWord kLevelWords[] = {
     {"debug", Level::Debug},     {"trace", Level::Trace},    {"verbose", Level::Trace},
 };
 
-// A level field further into the line than this is not taken as the level.
 constexpr uint32_t kLevelWindow = 512;
 
-// Keywords that point at a problem, wherever they are in the line. They are
-// counted per line for the summary, and they give a line without a level
-// field a level: an error keyword makes it an error, a warning keyword a
-// warning. Lines WITH a level field keep that level -- "INFO ... retrying"
-// stays INFO -- but still count towards the keyword statistics.
+// keywords anywhere in the line. give lines without a level field a level.
+// "INFO ... retrying" stays INFO but still counts as a keyword
 enum class KeywordKind : uint8_t { Error, Warning };
 
 struct Keyword {
-    const char* text;    // lower case; matched ASCII-case-insensitively
+    const char* text; // lower case
     KeywordKind kind;
-    bool word_start;     // must start a word ("fail" in "failed", not in "nofail")
-    bool word_end = false; // must also end one ("invalid", not "invalidSet")
+    bool word_start; // "fail" in "failed", not "nofail"
+    bool word_end = false; // "invalid", not "invalidSet"
 };
 
 constexpr Keyword kKeywords[] = {
-    {"error", KeywordKind::Error, false}, // also IOError, OSError
-    {"exception", KeywordKind::Error, false}, // also NullPointerException
-    {"fail", KeywordKind::Error, true},   // fail, failed, failure, failing
+    {"error", KeywordKind::Error, false}, // IOError etc
+    {"exception", KeywordKind::Error, false},
+    {"fail", KeywordKind::Error, true}, // fail/failed/failure/failing
     {"fatal", KeywordKind::Error, true},
     {"panic", KeywordKind::Error, true},
     {"traceback", KeywordKind::Error, true},
@@ -80,7 +70,7 @@ constexpr Keyword kKeywords[] = {
     {"timeout", KeywordKind::Warning, true},
     {"timed out", KeywordKind::Warning, true},
     {"deprecated", KeywordKind::Warning, true},
-    {"retry", KeywordKind::Warning, true}, // retry, retrying
+    {"retry", KeywordKind::Warning, true},
     {"unable to", KeywordKind::Warning, true},
     {"cannot", KeywordKind::Warning, true},
     {"invalid", KeywordKind::Warning, true, true},

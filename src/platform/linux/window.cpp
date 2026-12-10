@@ -1,15 +1,8 @@
-// X11 window for the GUI, speaking the X11 wire protocol directly over the
-// display socket. There is no libX11/libxcb dependency: the binary can be
-// linked fully statically and runs on any Linux (or BSD) desktop with an X
-// server -- Xorg, or XWayland on Wayland desktops, WSLg, X forwarding over
-// SSH, VNC servers.
-//
-// What it implements of the protocol: connection setup with MIT-MAGIC-
-// COOKIE-1 authentication (~/.Xauthority), one TrueColor window, PutImage in
-// strips below the maximum request size, keyboard mapping (GetKeyboardMap-
-// ping) for keys and typed text, the CLIPBOARD selection both ways, cursors
-// from the core cursor font, _NET_WM_ICON / _NET_WM_NAME, WM_DELETE_WINDOW
-// and XDND version 5 for files dropped from a file manager.
+// raw X11 wire protocol over the display socket, no libX11/xcb. that's what
+// lets the linux build be fully static. works with Xorg, XWayland, WSLg, ssh -X.
+// implements just enough: MIT-MAGIC-COOKIE-1, one TrueColor window, PutImage in
+// strips, keymap, CLIPBOARD, cursor font, _NET_WM_*, XDND v5.
+// if you need to touch this, the X11 protocol spec is your friend. good luck
 
 #include "gui/window.hpp"
 
@@ -43,10 +36,10 @@ uint16_t rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | p[1] << 8)
 uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24; }
 int16_t rds16(const uint8_t* p) { return static_cast<int16_t>(rd16(p)); }
 
-// Request builder: the client chose little-endian byte order at setup.
+// little-endian, picked at setup
 struct Req {
     std::vector<uint8_t> b;
-    Req(uint8_t opcode, uint8_t data = 0) { b = {opcode, data, 0, 0}; }
+    Req(uint8_t opcode, uint8_t data = 0) : b{opcode, data, 0, 0} {}
     Req& u8(uint8_t v) { b.push_back(v); return *this; }
     Req& u16(uint16_t v) { b.push_back(static_cast<uint8_t>(v)); b.push_back(static_cast<uint8_t>(v >> 8)); return *this; }
     Req& u32(uint32_t v) { u16(static_cast<uint16_t>(v)); return u16(static_cast<uint16_t>(v >> 16)); }
@@ -59,7 +52,7 @@ struct Req {
         while (b.size() % 4) b.push_back(0);
         return *this;
     }
-    // Fills in the length field (4-byte units).
+    // length in 4-byte units
     std::vector<uint8_t>& done() {
         pad();
         const size_t units = b.size() / 4;
@@ -69,14 +62,13 @@ struct Req {
     }
 };
 
-// Keysym -> Key (non-printing keys and letters/digits for shortcuts).
 Key keysym_to_key(uint32_t ks) {
     if (ks >= 'a' && ks <= 'z') return static_cast<Key>(ks - 32);
     if ((ks >= 'A' && ks <= 'Z') || (ks >= '0' && ks <= '9')) return static_cast<Key>(ks);
     if (ks >= 0xffbe && ks <= 0xffc9) return static_cast<Key>(static_cast<uint32_t>(Key::F1) + (ks - 0xffbe));
     switch (ks) {
         case 0xff08: return Key::Backspace;
-        case 0xff09: case 0xfe20: return Key::Tab; // Tab, ISO_Left_Tab (Shift+Tab)
+        case 0xff09: case 0xfe20: return Key::Tab; // Tab, ISO_Left_Tab
         case 0xff0d: case 0xff8d: return Key::Enter;
         case 0xff1b: return Key::Escape;
         case 0x20: return Key::Space;
@@ -94,19 +86,19 @@ Key keysym_to_key(uint32_t ks) {
     }
 }
 
-// Keysym -> Unicode code point for typed text (0 = none).
+// 0 = none
 uint32_t keysym_to_unicode(uint32_t ks) {
-    if ((ks >= 0x20 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff)) return ks; // Latin-1 = Unicode
-    if ((ks & 0xff000000u) == 0x01000000u) return ks & 0x00ffffffu;           // direct Unicode keysyms
-    if (ks >= 0xffb0 && ks <= 0xffb9) return '0' + (ks - 0xffb0);             // keypad digits
+    if ((ks >= 0x20 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff)) return ks; // latin-1 = unicode
+    if ((ks & 0xff000000u) == 0x01000000u) return ks & 0x00ffffffu;
+    if (ks >= 0xffb0 && ks <= 0xffb9) return '0' + (ks - 0xffb0); // keypad
     switch (ks) {
-        case 0x20ac: return 0x20ac;  // EuroSign
+        case 0x20ac: return 0x20ac;
         case 0xffaa: return '*';
         case 0xffab: return '+';
         case 0xffad: return '-';
         case 0xffae: return '.';
         case 0xffaf: return '/';
-        case 0xfe50: return '`';     // dead keys: typed as their spacing form
+        case 0xfe50: return '`'; // dead keys -> spacing form
         case 0xfe51: return 0xb4;
         case 0xfe52: return '^';
         case 0xfe53: return '~';
@@ -149,12 +141,11 @@ int mask_bits(uint32_t m) {
     return n;
 }
 
-// "file:///home/a%20b/x.log" -> "/home/a b/x.log"
 std::string uri_to_path(std::string u) {
     while (!u.empty() && (u.back() == '\r' || u.back() == '\n')) u.pop_back();
     if (u.rfind("file://", 0) != 0) return {};
     u = u.substr(7);
-    const size_t slash = u.find('/'); // skip a host name ("file://host/path")
+    const size_t slash = u.find('/'); // file://host/path
     if (slash == std::string::npos) return {};
     u = u.substr(slash);
     std::string out;
@@ -189,7 +180,6 @@ public:
         scale_ = read_scale();
         load_keymap();
 
-        // all atoms in one round trip
         struct { uint32_t* var; const char* name; } atoms[] = {
             {&a_protocols_, "WM_PROTOCOLS"},
             {&a_delete_, "WM_DELETE_WINDOW"},
@@ -230,7 +220,6 @@ public:
 
         win_ = new_id();
         const uint32_t events = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000 | 0x400000;
-        // background-pixel, border-pixel, bit-gravity, event-mask, colormap
         Req r(1, depth_);
         r.u32(win_).u32(root_).u16(static_cast<uint16_t>((screen_w_ - width_) / 2))
             .u16(static_cast<uint16_t>(std::max(0, (screen_h_ - height_) / 2)))
@@ -241,7 +230,7 @@ public:
 
         gc_ = new_id();
         Req g(55);
-        g.u32(gc_).u32(win_).u32(0x10000).u32(0); // graphics-exposures off
+        g.u32(gc_).u32(win_).u32(0x10000).u32(0); // no graphics-exposures
         send(g.done());
 
         const uint32_t protos[] = {a_delete_};
@@ -252,9 +241,9 @@ public:
         change_property(win_, a_xdnd_aware_, 4, 32, &xdnd_version, 1);
         const uint32_t pid = static_cast<uint32_t>(getpid());
         change_property(win_, a_net_pid_, 6 /* CARDINAL */, 32, &pid, 1);
-        // WM_NORMAL_HINTS: minimum size
+        // min size
         uint32_t hints[18] = {};
-        hints[0] = 1u << 4; // PMinSize
+        hints[0] = 1u << 4;
         hints[5] = static_cast<uint32_t>(640 * scale_ / 100);
         hints[6] = static_cast<uint32_t>(420 * scale_ / 100);
         change_property(win_, 40 /* WM_NORMAL_HINTS */, 41 /* WM_SIZE_HINTS */, 32, hints, 18);
@@ -292,7 +281,7 @@ public:
                                                .count());
                 if (wait_ms < 0) wait_ms = 0;
             }
-            if (!out.empty()) wait_ms = 0; // just collect what else is there
+            if (!out.empty()) wait_ms = 0;
             pollfd p[2] = {{fd_, POLLIN, 0}, {wake_r_, POLLIN, 0}};
             const int n = poll(p, wake_r_ >= 0 ? 2 : 1, wait_ms);
             if (n < 0 && errno != EINTR) {
@@ -356,7 +345,7 @@ public:
     void set_title(const std::string& utf8) override {
         change_property(win_, a_net_name_, a_utf8_, 8, utf8.data(), utf8.size());
         change_property(win_, a_net_icon_name_, a_utf8_, 8, utf8.data(), utf8.size());
-        std::string latin; // WM_NAME is Latin-1 for old window managers
+        std::string latin; // old WMs want latin-1
         for (unsigned char c : utf8) latin += c < 0x80 ? static_cast<char>(c) : (c & 0xC0) == 0x80 ? '\0' : '?';
         latin.erase(std::remove(latin.begin(), latin.end(), '\0'), latin.end());
         change_property(win_, 39 /* WM_NAME */, 31 /* STRING */, 8, latin.data(), latin.size());
@@ -365,7 +354,6 @@ public:
 
     void set_cursor(Cursor c) override {
         if (!cursor_font_) return;
-        // glyphs of the standard cursor font
         const uint16_t glyph = c == Cursor::IBeam ? 152 : c == Cursor::Hand ? 60 : c == Cursor::ResizeV ? 116 : 68;
         uint32_t& id = cursors_[static_cast<int>(c)];
         if (!id) {
@@ -375,7 +363,7 @@ public:
                 .u16(0).u16(0).u16(0).u16(0xFFFF).u16(0xFFFF).u16(0xFFFF);
             send(r.done());
         }
-        send(Req(2).u32(win_).u32(0x4000).u32(id).done()); // ChangeWindowAttributes: cursor
+        send(Req(2).u32(win_).u32(0x4000).u32(id).done());
         flush();
     }
 
@@ -391,14 +379,13 @@ public:
 
     void set_clipboard(const std::string& utf8) override {
         clip_ = utf8.substr(0, std::min<size_t>(utf8.size(), max_request_bytes_ - 64));
-        send(Req(22).u32(win_).u32(a_clipboard_).u32(0).done()); // SetSelectionOwner
+        send(Req(22).u32(win_).u32(a_clipboard_).u32(0).done());
         flush();
         own_clipboard_ = true;
     }
 
     std::string clipboard() override {
         if (own_clipboard_) return clip_;
-        // ConvertSelection, then wait for SelectionNotify
         send(Req(24).u32(win_).u32(a_clipboard_).u32(a_utf8_).u32(a_sel_prop_).u32(0).done());
         flush();
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
@@ -433,9 +420,6 @@ public:
     }
 
 private:
-    // ------------------------------------------------------------------
-    // connection
-    // ------------------------------------------------------------------
 
     bool connect_display(std::string& error) {
         const char* d = std::getenv("DISPLAY");
@@ -457,9 +441,9 @@ private:
         screen_num_ = dot == std::string::npos ? 0 : std::atoi(rest.c_str() + dot + 1);
 
         if (host.empty() || host == "unix" || host[0] == '/') {
-            std::string path = host.size() > 1 && host[0] == '/' ? disp.substr(0, colon) // e.g. macOS launchd socket
+            std::string path = host.size() > 1 && host[0] == '/' ? disp.substr(0, colon) // macOS launchd socket
                                                                 : "/tmp/.X11-unix/X" + std::to_string(display_num_);
-            // Linux abstract socket first (works inside some sandboxes), then the file
+            // abstract socket first (works in some sandboxes)
             if (host.empty() || host == "unix") {
                 fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
                 sockaddr_un a{};
@@ -507,7 +491,6 @@ private:
         return setup(error);
     }
 
-    // Finds the MIT-MAGIC-COOKIE-1 for this display in the Xauthority file.
     bool find_cookie(std::string& name, std::string& data) {
         std::string path;
         if (const char* x = std::getenv("XAUTHORITY")) path = x;
@@ -526,7 +509,7 @@ private:
         size_t i = 0;
         auto field = [&](std::string& out) {
             if (i + 2 > buf.size()) return false;
-            const size_t len = static_cast<size_t>(buf[i] << 8 | buf[i + 1]); // big-endian
+            const size_t len = static_cast<size_t>(buf[i] << 8 | buf[i + 1]);
             i += 2;
             if (i + len > buf.size()) return false;
             out.assign(reinterpret_cast<const char*>(&buf[i]), len);
@@ -560,7 +543,7 @@ private:
         r.u8(0).u16(11).u16(0).u16(static_cast<uint16_t>(auth_name.size())).u16(static_cast<uint16_t>(auth_data.size()))
             .u16(0);
         r.bytes(auth_name.data(), auth_name.size()).pad().bytes(auth_data.data(), auth_data.size()).pad();
-        send_raw(r.b.data(), r.b.size()); // not a request: no sequence number
+        send_raw(r.b.data(), r.b.size()); // no sequence number
         flush();
         uint8_t head[8];
         if (!read_exact(head, 8)) {
@@ -578,7 +561,6 @@ private:
             if (len == 0) error += "authentication required (xhost / Xauthority)";
             return false;
         }
-        // s starts at byte 8 of the setup reply
         id_base_ = rd32(&s[4]);
         id_mask_ = rd32(&s[8]);
         const uint16_t vendor_len = rd16(&s[16]);
@@ -588,7 +570,7 @@ private:
         min_keycode_ = s[26];
         max_keycode_ = s[27];
         size_t o = 32 + ((vendor_len + 3) & ~3u);
-        std::vector<std::pair<int, int>> formats; // depth, bpp
+        std::vector<std::pair<int, int>> formats;
         for (int i = 0; i < nformats; ++i, o += 8) formats.push_back({s[o], s[o + 1]});
         for (int sc = 0; sc < nscreens; ++sc) {
             const uint8_t* p = &s[o];
@@ -668,10 +650,6 @@ private:
 
     uint32_t new_id() { return id_base_ | ((++id_next_ * (id_mask_ & -id_mask_)) & id_mask_); }
 
-    // ------------------------------------------------------------------
-    // I/O
-    // ------------------------------------------------------------------
-
     void send(const std::vector<uint8_t>& b) {
         ++seq_;
         send_raw(b.data(), b.size());
@@ -692,7 +670,7 @@ private:
             }
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                // The server is busy writing to us: read so neither side blocks.
+                // server is writing to us, read so nobody deadlocks
                 pollfd p{fd_, POLLOUT | POLLIN, 0};
                 poll(&p, 1, 100);
                 if (p.revents & POLLIN) fill();
@@ -703,7 +681,6 @@ private:
         out_.clear();
     }
 
-    // Reads whatever is available into in_ (blocking until at least one byte).
     bool fill() {
         uint8_t tmp[65536];
         for (;;) {
@@ -734,19 +711,18 @@ private:
         }
     }
 
-    // Takes one complete packet out of in_ if there is one: events go to
-    // pending_events_, replies to replies_. Returns false if incomplete.
+    // false if incomplete
     bool read_buffered_packet() {
         const size_t avail = in_.size() - in_pos_;
         if (avail < 32) return false;
         const uint8_t* p = in_.data() + in_pos_;
         size_t len = 32;
-        if (p[0] == 1) len += static_cast<size_t>(rd32(p + 4)) * 4; // reply
+        if (p[0] == 1) len += static_cast<size_t>(rd32(p + 4)) * 4;
         if (avail < len) return false;
         if (p[0] == 1) {
             replies_.push_back({rd16(p + 2), std::vector<uint8_t>(p, p + len)});
         } else if (p[0] == 0) {
-            errors_.push_back(rd16(p + 2)); // error; sequence number
+            errors_.push_back(rd16(p + 2));
         } else {
             Packet e;
             std::memcpy(e.data(), p, 32);
@@ -757,7 +733,6 @@ private:
         return true;
     }
 
-    // Waits for the reply to the last request sent (or to request `seq`).
     bool reply(std::vector<uint8_t>& out) { return reply_to(seq_, out); }
 
     bool reply_to(uint32_t seq, std::vector<uint8_t>& out) {
@@ -785,7 +760,7 @@ private:
         }
     }
 
-    // A round trip, so that errors (e.g. from CreateWindow) show up.
+    // round trip so errors (CreateWindow etc) show up
     bool sync(std::string& error) {
         errors_.clear();
         send(Req(43).done()); // GetInputFocus
@@ -827,7 +802,7 @@ private:
         std::vector<uint8_t> rep;
         if (!reply(rep) || rep.size() < 32) return {};
         const uint32_t type = rd32(&rep[8]);
-        if (type == atom_incr()) return {}; // too large for one transfer
+        if (type == atom_incr()) return {}; // too big
         const int format = rep[1];
         const size_t n = static_cast<size_t>(rd32(&rep[16])) * static_cast<size_t>(std::max(1, format / 8));
         return std::string(reinterpret_cast<const char*>(rep.data() + 32), std::min(n, rep.size() - 32));
@@ -855,10 +830,6 @@ private:
         send_event(dest, ev);
     }
 
-    // ------------------------------------------------------------------
-    // keyboard, scale, cursors
-    // ------------------------------------------------------------------
-
     void load_keymap() {
         const int count = max_keycode_ - min_keycode_ + 1;
         Req r(101);
@@ -881,7 +852,7 @@ private:
             const int v = std::atoi(s);
             if (v >= 50 && v <= 400) return v;
         }
-        // Xft.dpi from the RESOURCE_MANAGER property (what GTK/Qt use on X11)
+        // Xft.dpi, same thing GTK/Qt read
         send(Req(20, 0).u32(root_).u32(23 /* RESOURCE_MANAGER */).u32(31 /* STRING */).u32(0).u32(1u << 16).done());
         std::vector<uint8_t> rep;
         if (reply(rep) && rep.size() > 32) {
@@ -907,10 +878,6 @@ private:
         send(r.done());
     }
 
-    // ------------------------------------------------------------------
-    // events
-    // ------------------------------------------------------------------
-
     static uint32_t mods_of(uint16_t state) {
         uint32_t m = 0;
         if (state & 1) m |= kModShift;
@@ -932,7 +899,7 @@ private:
                 e.key = keysym_to_key(base);
                 if (e.key == Key::None) e.key = keysym_to_key(keysym(kc, 1));
                 if (e.key != Key::None) out.push_back(e);
-                if (state & (4 | 8)) break; // Ctrl/Alt: a shortcut, not text
+                if (state & (4 | 8)) break; // ctrl/alt = shortcut
                 int col = level3 && keysyms_per_code_ > 4 ? 4 : 0;
                 uint32_t ks = keysym(kc, col);
                 const bool letter = (ks >= 'a' && ks <= 'z') || (ks >= 0xe0 && ks <= 0xfe && ks != 0xf7);
@@ -941,7 +908,7 @@ private:
                     if (up) ks = up;
                     else if (letter) ks = ks >= 'a' && ks <= 'z' ? ks - 32 : ks - 32;
                 }
-                if (ks >= 0xff00 && ks <= 0xff1b) break; // BackSpace, Tab, Return, Escape
+                if (ks >= 0xff00 && ks <= 0xff1b) break;
                 if (const uint32_t cp = keysym_to_unicode(ks)) {
                     Event t{Event::Text};
                     append_utf8(t.text, cp);
@@ -988,7 +955,7 @@ private:
                 break;
             }
             case 8: { // LeaveNotify
-                if (p[30] != 0) break; // only "normal" leaves, not grabs
+                if (p[30] != 0) break; // only normal leaves
                 Event e{Event::MouseMove};
                 e.x = e.y = -1;
                 out.push_back(e);
@@ -1011,12 +978,12 @@ private:
                 if (rd32(&p[12]) == a_clipboard_) own_clipboard_ = false;
                 break;
             case 30: answer_selection_request(p); break;
-            case 31: // SelectionNotify (drag and drop data arrived)
+            case 31: // SelectionNotify (dnd data)
                 if (rd32(&p[12]) == a_xdnd_selection_) finish_drop(rd32(&p[20]), out);
                 break;
             case 33: handle_client_message(p, out); break;
             case 34: // MappingNotify
-                if (p[4] == 1) load_keymap(); // keyboard mapping changed
+                if (p[4] == 1) load_keymap();
                 break;
             default: break;
         }
@@ -1025,7 +992,7 @@ private:
     void answer_selection_request(const Packet& p) {
         const uint32_t time = rd32(&p[4]), requestor = rd32(&p[12]), selection = rd32(&p[16]), target = rd32(&p[20]);
         uint32_t prop = rd32(&p[24]);
-        if (!prop) prop = target; // obsolete clients
+        if (!prop) prop = target; // ancient clients
         bool ok = false;
         if (selection == a_clipboard_ && own_clipboard_) {
             if (target == a_targets_) {
@@ -1038,7 +1005,7 @@ private:
             }
         }
         uint8_t ev[32] = {};
-        ev[0] = 31; // SelectionNotify
+        ev[0] = 31;
         auto put = [&](int off, uint32_t v) { std::memcpy(ev + off, &v, 4); };
         put(4, time);
         put(8, requestor);
@@ -1064,7 +1031,6 @@ private:
             flush();
         } else if (type == a_xdnd_drop_) {
             drag_source_ = l[0];
-            // ask the source for the file list; the answer is a SelectionNotify
             send(Req(24).u32(win_).u32(a_xdnd_selection_).u32(a_uri_list_).u32(a_sel_prop_).u32(l[2]).done());
             flush();
         }

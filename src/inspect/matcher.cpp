@@ -44,8 +44,7 @@ void MultiMatcher::build(std::vector<Literal> literals) {
     }
     prefix_ = static_cast<int>(std::min<size_t>(4, std::max<size_t>(1, shortest)));
 
-    // Literals with similar prefixes share a bucket, which keeps each
-    // bucket's nibble sets small (fewer false candidates).
+    // similar prefixes share a bucket -> fewer false candidates
     std::vector<uint32_t> order(lits_.size());
     std::iota(order.begin(), order.end(), 0u);
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
@@ -66,7 +65,6 @@ void MultiMatcher::build(std::vector<Literal> literals) {
         std::memcpy(lo_[k] + 16, lo_[k], 16);
         std::memcpy(hi_[k] + 16, hi_[k], 16);
     }
-    // Prefix hash table for verification.
     key_mask_ = prefix_ == 4 ? 0xFFFFFFFFu : ((1u << (8 * prefix_)) - 1);
     auto key_of = [&](const std::string& u) {
         uint32_t k = 0;
@@ -90,7 +88,6 @@ void MultiMatcher::build(std::vector<Literal> literals) {
         i = j;
     }
 
-    // Exact per-byte masks (scalar path and the 0x20..0x5F AVX2 tables).
     for (size_t i = 0; i < order.size(); ++i) {
         const size_t b = i * buckets / order.size();
         const std::string& u = upper_[order[i]];
@@ -178,7 +175,6 @@ void MultiMatcher::find_avx2(const unsigned char* p, size_t n, std::vector<Hit>&
     const __m256i h4 = _mm256_set1_epi8(4), h5 = _mm256_set1_epi8(5);
     alignas(32) unsigned char cand[32];
     size_t i = 0;
-    // Each step loads bytes [i, i + 32 + prefix - 1).
     const size_t pre = static_cast<size_t>(prefix_);
     while (i + 32 + pre - 1 <= n) {
         __m256i res = _mm256_set1_epi8(-1);
@@ -187,8 +183,7 @@ void MultiMatcher::find_avx2(const unsigned char* p, size_t n, std::vector<Hit>&
             const __m256i lon = _mm256_and_si256(v, nib);
             const __m256i hin = _mm256_and_si256(_mm256_srli_epi16(v, 4), nib);
             __m256i m = _mm256_and_si256(_mm256_shuffle_epi8(lo[k], lon), _mm256_shuffle_epi8(hi[k], hin));
-            // Letters (0x40..0x5F after upper-casing) get exact masks; the
-            // nibble AND is exact enough for everything else.
+            // letters get exact masks, the nibble AND is good enough for the rest
             m = _mm256_blendv_epi8(m, _mm256_shuffle_epi8(ex[k][2], lon), _mm256_cmpeq_epi8(hin, h4));
             m = _mm256_blendv_epi8(m, _mm256_shuffle_epi8(ex[k][3], lon), _mm256_cmpeq_epi8(hin, h5));
             res = _mm256_and_si256(res, m);

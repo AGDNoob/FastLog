@@ -4,23 +4,14 @@
 
 namespace fastlog::kernel::utf16 {
 
-// Scanner for UTF-16 text (LE or BE), e.g. the Unicode logs many Windows
-// tools write. The byte kernels would see every ASCII character followed
-// by a NUL byte and report nonsense (one "line" per 0x0A byte, NUL bytes
-// as content, ...), so UTF-16 gets its own code-unit based pass.
-//
-// Units: line lengths are in CHARACTERS (code points; a surrogate pair is
-// one character), since byte counts are meaningless for UTF-16. ascii_chars
-// counts code units < 0x80, non_ascii_chars counts code points >= 0x80,
-// invalid_sequences counts unpaired surrogates plus a dangling odd byte.
-//
-// Scalar on purpose: UTF-16 files are rare and usually small, and this
-// keeps the logic trivially auditable. Streaming like the byte kernels.
+// utf-16 (windows tools love it). byte kernels would see a NUL after every
+// char and report garbage, so it gets its own pass. lengths are in chars.
+// scalar on purpose, these files are rare and small
 struct State {
     uint64_t open_line_chars = 0;
     uint16_t prev_unit = 0;
-    bool pending_high = false;  // previous unit was a high surrogate
-    bool has_odd = false;       // a piece ended in the middle of a code unit
+    bool pending_high = false; // last unit was a high surrogate
+    bool has_odd = false; // piece ended mid code unit
     unsigned char odd = 0;
 };
 
@@ -44,8 +35,8 @@ inline void close_line(ScanResult& r, State& st) noexcept {
 inline void unit(ScanResult& r, State& st, uint16_t u) noexcept {
     if (st.pending_high) {
         st.pending_high = false;
-        if (u >= 0xDC00 && u <= 0xDFFF) { st.prev_unit = u; return; } // pair complete, already counted
-        r.invalid_sequences++;                                       // unpaired high surrogate
+        if (u >= 0xDC00 && u <= 0xDFFF) { st.prev_unit = u; return; } // pair complete
+        r.invalid_sequences++; // unpaired high
     }
     if (u >= 0xD800 && u <= 0xDBFF) {
         st.pending_high = true;
@@ -54,7 +45,7 @@ inline void unit(ScanResult& r, State& st, uint16_t u) noexcept {
         st.prev_unit = u;
         return;
     }
-    if (u >= 0xDC00 && u <= 0xDFFF) r.invalid_sequences++; // unpaired low surrogate (still a "character")
+    if (u >= 0xDC00 && u <= 0xDFFF) r.invalid_sequences++; // unpaired low
 
     switch (u) {
         case ',': r.delimiters[0]++; break;

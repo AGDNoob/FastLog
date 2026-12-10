@@ -13,8 +13,7 @@ namespace detail {
 #define FASTLOG_AVX2 __attribute__((target("avx2,popcnt,bmi")))
 #define FASTLOG_AVX2_INLINE __attribute__((target("avx2,popcnt,bmi"), always_inline))
 
-// Needs its own target("avx2") function because lambdas don't inherit the
-// target attribute from their enclosing function.
+// own target("avx2") function, lambdas don't inherit the target attribute
 FASTLOG_AVX2
 inline uint64_t hsum_avx2(__m256i v) noexcept {
     __m256i sad = _mm256_sad_epu8(v, _mm256_setzero_si256());
@@ -24,17 +23,10 @@ inline uint64_t hsum_avx2(__m256i v) noexcept {
            static_cast<uint64_t>(_mm256_extract_epi64(sad, 3));
 }
 
-// Flushes the uint8-lane accumulators into `r` and resets them. This MUST
-// be a real target("avx2") function, not a lambda inside scan(): a lambda
-// does not inherit its enclosing function's target attribute, so it would
-// be compiled for the baseline (non-AVX2) target while handling __m256i.
-// On Windows x64, passing __m256i by value then goes through a stack
-// temporary that non-AVX2 code doesn't reliably 32-byte align -- a real,
-// reproducible SIGSEGV this project shipped once (caught by
-// tests/cli_regression.cpp, not by the in-process unit tests, where the
-// compiler inlined the problem away). Accumulators are passed by
-// reference; the only by-value __m256i crossings are into AVX2-targeted
-// functions.
+// DO NOT turn this into a lambda in scan(). lambdas don't get target("avx2"),
+// so __m256i by value goes through a stack temp that isn't 32-byte aligned on
+// win64 -> segfault. shipped that once. cli_regression catches it, the unit
+// tests don't (inlined away). accumulators by reference.
 FASTLOG_AVX2
 inline void flush_accumulators(ScanResult& r,
                                 __m256i& acc_comma, __m256i& acc_semi, __m256i& acc_colon, __m256i& acc_eq,
@@ -52,18 +44,8 @@ inline void flush_accumulators(ScanResult& r,
     acc_tab = acc_pipe = acc_space = vzero;
 }
 
-// ---------------------------------------------------------------------------
-// SIMD UTF-8 validation (Keiser & Lemire, "Validating UTF-8 In Less Than
-// One Instruction Per Byte", 2021 -- the algorithm simdjson uses). Each
-// byte is classified by three 16-entry nibble lookups (high nibble of the
-// previous byte, low nibble of the previous byte, high nibble of the
-// current byte); ANDing them leaves an error bit exactly where a 2-byte
-// rule is broken (too short, too long, overlong, surrogate, > U+10FFFF).
-// Third/fourth-byte continuation requirements are checked separately with
-// two saturating subtractions. Only a yes/no per block: blocks that fail
-// are re-run through the exact scalar validator so invalid sequences are
-// counted precisely (see scan()).
-// ---------------------------------------------------------------------------
+// SIMD UTF-8 validation, Keiser & Lemire 2021 (same as simdjson). only yes/no per
+// block, failing blocks go through the scalar validator for exact counts
 
 constexpr uint8_t TOO_SHORT = 1 << 0;
 constexpr uint8_t TOO_LONG = 1 << 1;
@@ -111,8 +93,7 @@ inline __m256i utf8_errors(const __m256i input, const __m256i prev_input) noexce
         static_cast<char>(TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE),
         TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT));
 
-    // prev<N>: the input shifted right by N bytes, with the last N bytes of
-    // prev_input shifted in at the front.
+    // input shifted right by N bytes, last N of prev_input shifted in
     const __m256i joined = _mm256_permute2x128_si256(prev_input, input, 0x21);
     const __m256i prev1 = _mm256_alignr_epi8(input, joined, 16 - 1);
     const __m256i prev2 = _mm256_alignr_epi8(input, joined, 16 - 2);
@@ -130,8 +111,7 @@ inline __m256i utf8_errors(const __m256i input, const __m256i prev_input) noexce
     return _mm256_xor_si256(must23_80, special);
 }
 
-// Non-zero iff the vector ends inside a multi-byte sequence (a lead byte
-// in one of its last 3 positions that needs more bytes than remain).
+// != 0 if the vector ends mid multi-byte sequence
 FASTLOG_AVX2_INLINE
 inline bool ends_incomplete(const __m256i input) noexcept {
     const __m256i max_value = _mm256_setr_epi8(
@@ -143,27 +123,17 @@ inline bool ends_incomplete(const __m256i input) noexcept {
 
 } // namespace detail
 
-// Fused single-pass AVX2 kernel, 64 bytes (two 32-byte vectors) per
-// iteration:
-//   - delimiters: counted in uint8 vector lanes, flushed every 127 iterations
-//   - line statistics: from a 64-bit newline bitmask, one ctz per '\n'
-//   - non-ASCII: only for blocks whose sign-bit mask is non-zero, so pure
-//     ASCII input (the common case for logs) never pays for it; such
-//     blocks are popcounted and validated with the SIMD UTF-8 check, and
-//     only blocks that FAIL it go through the exact scalar validator.
-// Hot counters live in locals (not in `r`/`st`, which the compiler must
-// assume may alias each other and keep reloading from memory).
-//
-// Streaming: may be called any number of times with consecutive pieces of
-// one stream and the same `st`; call kernel::finish() after the last one.
+// fused single pass, 64 bytes per iteration. delimiters in u8 lanes (flushed
+// every 127 iters), newlines via bitmask + ctz, non-ascii only for blocks that
+// have it (pure ascii logs never pay). counters are locals on purpose, r/st may
+// alias and the compiler keeps reloading them otherwise.
+// can be called repeatedly on consecutive pieces, finish() at the end
 FASTLOG_AVX2
 inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noexcept {
     const unsigned char prev_piece_byte = st.prev_byte;
     int64_t line_start = -static_cast<int64_t>(st.open_line_bytes);
     uint64_t lines = 0, empty = 0, sum = 0, max_len = 0, crlf = 0, lf = 0;
     uint64_t non_ascii = 0, cont = 0;
-    // UTF-8 validator state + invalid count, kept apart from the hot
-    // counters: it is only touched by the (rare) non-ASCII paths.
     ScanState u8 = st;
     ScanResult u8r;
 
@@ -187,8 +157,7 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
         const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
         const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32));
 
-        // Each lane gains at most 2 per iteration, so the uint8
-        // accumulators are flushed every 127 iterations (254 <= 255).
+        // +2 max per iteration, flush at 127 (254 <= 255)
         acc_comma = _mm256_sub_epi8(_mm256_sub_epi8(acc_comma, _mm256_cmpeq_epi8(a, vcomma)), _mm256_cmpeq_epi8(b, vcomma));
         acc_semi  = _mm256_sub_epi8(_mm256_sub_epi8(acc_semi,  _mm256_cmpeq_epi8(a, vsemi)),  _mm256_cmpeq_epi8(b, vsemi));
         acc_colon = _mm256_sub_epi8(_mm256_sub_epi8(acc_colon, _mm256_cmpeq_epi8(a, vcolon)), _mm256_cmpeq_epi8(b, vcolon));
@@ -197,7 +166,6 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
         acc_pipe  = _mm256_sub_epi8(_mm256_sub_epi8(acc_pipe,  _mm256_cmpeq_epi8(a, vpipe)),  _mm256_cmpeq_epi8(b, vpipe));
         acc_space = _mm256_sub_epi8(_mm256_sub_epi8(acc_space, _mm256_cmpeq_epi8(a, vspace)), _mm256_cmpeq_epi8(b, vspace));
 
-        // Sign bits = "byte >= 0x80" (unsigned by construction).
         const uint64_t hi_mask = static_cast<uint32_t>(_mm256_movemask_epi8(a)) |
                                  (static_cast<uint64_t>(static_cast<uint32_t>(_mm256_movemask_epi8(b))) << 32);
         if (__builtin_expect((hi_mask | u8.utf8_need) != 0, 0)) {
@@ -207,10 +175,7 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
             non_ascii += static_cast<uint64_t>(__builtin_popcountll(hi_mask));
             cont += static_cast<uint64_t>(__builtin_popcountll(cont_mask));
 
-            // SIMD check needs the bytes before the block only if a
-            // sequence is pending; with none pending, an all-ASCII "previous
-            // block" is equivalent. A sequence pending from the previous
-            // PIECE has no bytes in memory here -> exact scalar path.
+            // pending sequence from the previous PIECE -> bytes aren't here, go scalar
             bool fast = false;
             if (u8.utf8_need == 0 || i >= 32) {
                 const __m256i prev = u8.utf8_need
@@ -220,9 +185,7 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
                 fast = _mm256_testz_si256(err, err) != 0;
             }
             if (fast) {
-                // Block valid. Its end may sit inside a (so far valid)
-                // sequence: rebuild the exact scalar state from the last
-                // lead byte (within the last 3 bytes).
+                // block ok but may end mid sequence, rebuild scalar state from the last lead byte
                 u8.utf8_need = 0;
                 u8.utf8_lo = 0x80;
                 u8.utf8_hi = 0xBF;
@@ -263,8 +226,7 @@ inline void scan(const char* data, size_t len, ScanResult& r, ScanState& st) noe
         detail::flush_accumulators(r, acc_comma, acc_semi, acc_colon, acc_eq, acc_tab, acc_pipe, acc_space);
     }
 
-    // Publish the vector-loop counters, then let the scalar reference code
-    // handle the < 64-byte tail with the exact same semantics.
+    // scalar tail, same semantics
     r.lines += lines;
     r.empty_lines += empty;
     r.line_length_sum += sum;

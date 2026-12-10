@@ -2,6 +2,7 @@
 #include "../platform/platform.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
@@ -50,6 +51,19 @@ void remove_all_temp_files() {
         std::filesystem::remove(platform::native_path(p), ec);
     }
     r.files.clear();
+}
+
+std::string size_text(uint64_t bytes) {
+    const char* units[] = {"bytes", "KB", "MB", "GB", "TB", "PB"};
+    double v = static_cast<double>(bytes);
+    int u = 0;
+    while (v >= 1000 && u < 5) {
+        v /= 1000;
+        ++u;
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), u == 0 ? "%.0f %s" : "%.1f %s", v, units[u]);
+    return buf;
 }
 
 } // namespace fastlog::io

@@ -1,15 +1,6 @@
-// FastLog GUI entry point (fastlog-gui / FastLog.exe).
-//
-//   fastlog-gui [files or folders...]
-//
-// Developer options (no window needed -- used by the tests and for the
-// screenshots in the README):
-//   --screenshot out.png  render one frame offscreen and save it
-//   --size WxH            canvas size for --screenshot (default 1440x900)
-//   --scale N             display scale in percent (default 100)
-//   --search TEXT         --filter 0|1|2   --select ROW   --browser DIR
-//   --write-icon out.ico  write the application icon (.ico, or a 256 px .png)
-//   --threads N
+// fastlog-gui [files or folders...]
+// dev flags for tests/README screenshots: --screenshot out.png --size WxH
+// --scale N --search --filter --select --browser --write-icon --threads
 
 #include "app.hpp"
 #include "../io/source.hpp"
@@ -44,8 +35,7 @@ void show_error(const std::string& msg) {
 #endif
 }
 
-// The app icon at `size` px, with alpha: the logo is drawn once on black and
-// once on white; the difference gives the coverage of every pixel.
+// draw on black and on white, the difference is the alpha. cheap trick but works
 std::vector<uint32_t> render_icon(int size) {
     Canvas black, white;
     black.resize(size, size);
@@ -58,7 +48,6 @@ std::vector<uint32_t> render_icon(int size) {
     std::vector<uint32_t> out(static_cast<size_t>(size) * size);
     for (size_t i = 0; i < out.size(); ++i) {
         const uint32_t b = black.pixels()[i], w = white.pixels()[i];
-        // per channel: w - b = 255 * (1 - a)
         const int a = 255 - (static_cast<int>((w >> 8) & 0xFF) - static_cast<int>((b >> 8) & 0xFF));
         if (a <= 0) {
             out[i] = 0;
@@ -137,9 +126,9 @@ bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err)
         } else if (s == "--regex") {
             a.regex = true;
         } else if (s == "--export") {
-            a.export_lines = true; // save the shown lines, print where
+            a.export_lines = true;
         } else if (s == "--bookmark") {
-            a.bookmark = true; // bookmark the --select row
+            a.bookmark = true;
         } else if (s == "--filter") {
             const char* v = value("--filter");
             if (!v || !parse_int(v, a.filter) || a.filter > 2) {
@@ -157,11 +146,11 @@ bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err)
         } else if (s == "--since" || s == "--until") {
             const char* v = value(s.c_str());
             if (!v) return false;
-            (s == "--since" ? a.since : a.until) = v; // screenshots: a time range as if dragged in the timeline
+            (s == "--since" ? a.since : a.until) = v;
         } else if (s == "--remote-dialog") {
             const char* v = value("--remote-dialog");
             if (!v) return false;
-            a.remote = v; // screenshots: show the "Open from a server" dialog
+            a.remote = v;
         } else if (s == "--browser") {
             const char* v = value("--browser");
             if (!v) return false;
@@ -202,7 +191,7 @@ int run_screenshot(const Args& a) {
         }
         app.wait_idle();
     }
-    // first frame lays out (rows per page etc.), the second uses it
+    // first frame does the layout, second one uses it
     app.frame(canvas, in, a.scale);
     if (a.select >= 0) app.select_row(a.select);
     if (a.select >= 0 && a.bookmark) app.bookmark_selected();
@@ -235,7 +224,7 @@ int run_window(const Args& a) {
     std::vector<Event> events;
     bool redraw = true;
     Cursor last_cursor = Cursor::Arrow;
-    // Draws one frame; false if there is nothing to draw on (minimized).
+    // false if minimized
     auto render = [&]() {
         int w = 0, h = 0;
         win->client_size(w, h);
@@ -262,7 +251,6 @@ int run_window(const Args& a) {
         const int timeout = redraw ? 0 : app.tick_ms();
         if (!win->wait(events, timeout)) break;
         bool closed = false;
-        // input for this frame
         in.pressed = in.released = in.right_pressed = false;
         in.wheel = 0;
         in.keys.clear();
@@ -306,8 +294,6 @@ int run_window(const Args& a) {
         if (!dropped.empty()) app.open(dropped);
 
         if (!render()) redraw = false; // minimized
-        // a click that both pressed and released in one batch has been
-        // handled; nothing stays "down"
         if (in.released) in.down = false;
     }
     return 0;
@@ -321,7 +307,7 @@ int run(const std::vector<std::string>& argv) {
         return 2;
     }
     if (!a.write_icon.empty() && a.write_icon.size() > 4 && a.write_icon.substr(a.write_icon.size() - 4) == ".png") {
-        const auto png = encode_png(render_icon(256).data(), 256, 256, true); // Linux desktop icon
+        const auto png = encode_png(render_icon(256).data(), 256, 256, true); // linux desktop icon
         std::ofstream f(a.write_icon, std::ios::binary);
         f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
         return f ? 0 : 2;
@@ -341,7 +327,7 @@ int run(const std::vector<std::string>& argv) {
 } // namespace
 
 #ifdef _WIN32
-// GUI subsystem: no console. Arguments come as UTF-16 from the shell.
+// no console, args come as UTF-16
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -353,10 +339,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         args.push_back(std::move(s));
     }
     LocalFree(wargv);
-    // Started by ssh to answer a password prompt (see io/source.hpp): before
-    // anything touches standard output.
+    // askpass, before anything touches stdout
     if (fastlog::io::askpass_requested()) return fastlog::io::askpass_main(std::vector<std::string>(args.begin() + 1, args.end()), false);
-    // Started from a console with --screenshot etc.: let printf reach it.
+    // started from a console with --screenshot: let printf through
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         std::freopen("CONOUT$", "w", stdout);
         std::freopen("CONOUT$", "w", stderr);

@@ -1,7 +1,5 @@
-// Win32 window for the GUI: one top-level window that shows the software-
-// rendered frame with SetDIBitsToDevice. Only user32/gdi32/shell32/comdlg-
-// era APIs that exist on every Windows since 7; newer ones (per-monitor DPI,
-// dark title bar) are looked up at run time and skipped where missing.
+// one window, frame goes out via SetDIBitsToDevice. newer stuff (per monitor
+// dpi, dark title bar) is looked up at runtime
 
 #include "gui/window.hpp"
 
@@ -43,7 +41,7 @@ std::string narrow(const wchar_t* w, int len = -1) {
     if (n <= 0) return {};
     std::string s(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w, len, s.data(), n, nullptr, nullptr);
-    if (len < 0 && !s.empty()) s.pop_back(); // terminator
+    if (len < 0 && !s.empty()) s.pop_back();
     return s;
 }
 
@@ -100,12 +98,11 @@ public:
         wc.lpfnWndProc = &Win32Window::proc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); // from the .rc, if linked in
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); // from the .rc if linked
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kClassName;
-        RegisterClassExW(&wc); // fails harmlessly if already registered
+        RegisterClassExW(&wc);
 
-        // initial size in physical pixels for the primary monitor's DPI
         const int scale = system_scale();
         const int w = width * scale / 100, h = height * scale / 100;
         RECT wr{0, 0, w, h};
@@ -307,7 +304,7 @@ private:
             case WM_EXITSIZEMOVE: in_size_move_ = false; break;
             case WM_SIZE:
                 push(Event{Event::Resize});
-                // The system's move/size loop runs instead of ours: draw here.
+                // windows runs its own move/size loop, draw from here meanwhile
                 if (in_size_move_ && on_live_resize) on_live_resize();
                 return 0;
             case WM_DPICHANGED: {
@@ -380,7 +377,7 @@ private:
                     e.mods = current_mods();
                     push(e);
                 }
-                if (msg == WM_SYSKEYDOWN && wp != VK_F4) return 0; // keep Alt from opening the system menu
+                if (msg == WM_SYSKEYDOWN && wp != VK_F4) return 0; // no system menu on alt
                 break;
             }
             case WM_CHAR: {
@@ -389,7 +386,7 @@ private:
                     high_surrogate_ = ch;
                     return 0;
                 }
-                if (ch < 0x20 || ch == 0x7F) return 0; // control keys come as WM_KEYDOWN
+                if (ch < 0x20 || ch == 0x7F) return 0;
                 wchar_t buf[3] = {0, 0, 0};
                 if (ch >= 0xDC00 && ch <= 0xDFFF) {
                     if (!high_surrogate_) return 0;
@@ -486,7 +483,7 @@ private:
         HMODULE user = GetModuleHandleW(L"user32.dll");
         using SetCtx = BOOL(WINAPI*)(HANDLE);
         if (auto fn = reinterpret_cast<SetCtx>(reinterpret_cast<void*>(GetProcAddress(user, "SetProcessDpiAwarenessContext")))) {
-            if (fn(reinterpret_cast<HANDLE>(-4))) return; // PER_MONITOR_AWARE_V2 (Windows 10 1703+)
+            if (fn(reinterpret_cast<HANDLE>(-4))) return; // PER_MONITOR_AWARE_V2
         }
         using SetAware = BOOL(WINAPI*)();
         if (auto fn = reinterpret_cast<SetAware>(reinterpret_cast<void*>(GetProcAddress(user, "SetProcessDPIAware")))) fn();
@@ -506,9 +503,9 @@ private:
         using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
         if (auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
             const BOOL on = TRUE;
-            if (FAILED(fn(hwnd_, 20, &on, sizeof(on)))) fn(hwnd_, 19, &on, sizeof(on)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+            if (FAILED(fn(hwnd_, 20, &on, sizeof(on)))) fn(hwnd_, 19, &on, sizeof(on)); // DWMWA_USE_IMMERSIVE_DARK_MODE (19 on older builds)
             const COLORREF caption = RGB(0x15, 0x18, 0x20);
-            fn(hwnd_, 35, &caption, sizeof(caption)); // DWMWA_CAPTION_COLOR (Windows 11)
+            fn(hwnd_, 35, &caption, sizeof(caption)); // DWMWA_CAPTION_COLOR, win11
         }
     }
 

@@ -13,7 +13,7 @@ namespace fastlog::io {
 
 namespace {
 
-constexpr uint64_t kOverlap = 4096; // bytes fetched again to check the copy still matches
+constexpr uint64_t kOverlap = 4096; // re-fetched to check the copy still matches
 
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -42,21 +42,21 @@ std::string scheme_of(const std::string& arg) {
     return {};
 }
 
-// A value for curl's configuration file, in double quotes.
 std::string curl_quote(const std::string& s) {
     std::string out = "\"";
     for (char c : s) {
         if (c == '\\' || c == '"') out += '\\';
-        if (c == '\n' || c == '\r') continue; // can't be in a URL or password anyway
+        if (c == '\n' || c == '\r') continue;
         out += c;
     }
     return out + "\"";
 }
 
-// An argument of an sftp command, in double quotes.
+// a newline (%0A) would start a second sftp command. ask me how I know
 std::string sftp_quote(const std::string& s) {
     std::string out = "\"";
     for (char c : s) {
+        if (c == '\n' || c == '\r') continue;
         if (c == '\\' || c == '"') out += '\\';
         out += c;
     }
@@ -93,7 +93,6 @@ uint64_t file_size_or_0(const std::filesystem::path& p) {
     return ec ? 0 : n;
 }
 
-// Reads [off, off + n) of a file; shorter if the file is.
 std::string read_part(const std::filesystem::path& p, uint64_t off, size_t n) {
     platform::InputFile f;
     if (!f.open(platform::native_path(p))) return {};
@@ -102,7 +101,6 @@ std::string read_part(const std::filesystem::path& p, uint64_t off, size_t n) {
     return s;
 }
 
-// Appends [from, end) of file `src` to the open file `out`.
 bool copy_from(const std::filesystem::path& src, uint64_t from, platform::OutputFile& out, uint64_t& written) {
     platform::InputFile f;
     if (!f.open(platform::native_path(src))) return false;
@@ -117,7 +115,7 @@ bool copy_from(const std::filesystem::path& src, uint64_t from, platform::Output
     return true;
 }
 
-// A local path for an sftp command (forward slashes also on Windows).
+// forward slashes on windows too
 std::string slashed(const std::filesystem::path& p) {
     std::string s = p.u8string();
     std::replace(s.begin(), s.end(), '\\', '/');
@@ -132,11 +130,8 @@ bool is_source(const std::string& arg) {
     return arg == "-" || !scheme_of(arg).empty();
 }
 
-// ---------------------------------------------------------------------------
-// Standard input: a thread copies it to the temporary file as it comes. It
-// may block in a read for as long as the writing program runs, so it is
-// never joined; its state is shared and outlives the Source if need be.
-// ---------------------------------------------------------------------------
+// stdin reader thread. can block forever while the writer runs, so it's never
+// joined; state is shared_ptr'd and outlives the Source
 
 struct Source::StdinState {
     std::mutex mu;
@@ -145,6 +140,7 @@ struct Source::StdinState {
     uint64_t size = 0;
     bool started = false, ended = false, abandoned = false;
     std::string error;
+    std::filesystem::path dir;
     std::chrono::steady_clock::time_point last_data = std::chrono::steady_clock::now();
 };
 
@@ -152,6 +148,7 @@ void Source::start_stdin() {
     std::lock_guard<std::mutex> lock(stdin_->mu);
     if (stdin_->started) return;
     stdin_->started = true;
+    stdin_->dir = local_.parent_path();
     if (!stdin_->out.create(platform::native_path(local_))) {
         stdin_->error = "can't write a temporary file: " + stdin_->out.describe_error();
         stdin_->ended = true;
@@ -169,8 +166,12 @@ void Source::start_stdin() {
                 st->cv.notify_all();
                 return;
             }
-            if (!st->out.write(buf.data(), n)) {
-                st->error = "can't write a temporary file: " + st->out.describe_error();
+            const bool full = (st->size >> 26) != ((st->size + n) >> 26) && // every 64 MB
+                              platform::free_space(st->dir) < kMinFreeBytes + n;
+            if (full || !st->out.write(buf.data(), n)) {
+                st->error = full ? "stopped: the disk is almost full (" + size_text(kMinFreeBytes) +
+                                       " stays free); the input so far is shown"
+                                 : "can't write a temporary file: " + st->out.describe_error();
                 st->out.close();
                 st->ended = true;
                 st->cv.notify_all();
@@ -228,10 +229,6 @@ uint64_t Source::size() const {
     return size_;
 }
 
-// ---------------------------------------------------------------------------
-// Opening
-// ---------------------------------------------------------------------------
-
 std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error) {
     std::shared_ptr<Source> s(new Source);
     if (arg == "-") {
@@ -284,7 +281,7 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
             return nullptr;
         }
     }
-    // A "?" in an FTP or SFTP URL is part of a file pattern, not a query.
+    // "?" in ftp/sftp is a pattern, not a query
     const bool listable = s->scheme_ == "sftp" || s->scheme_ == "ftp" || s->scheme_ == "ftps";
     std::string bare_path = path.substr(0, path.find_first_of(listable ? "#" : "?#"));
     if (bare_path.empty()) bare_path = "/";
@@ -303,8 +300,7 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
 
     if (s->scheme_ == "sftp") {
         s->kind_ = Kind::Sftp;
-        // sftp://host/var/log/x is /var/log/x; sftp://host/~/logs/x is
-        // logs/x in the home folder (as curl reads it).
+        // sftp://host/~/logs/x = logs/x in home, like curl does it
         std::string p = percent_decode(s->listing_ ? bare_path.substr(0, bare_path.rfind('/') + 1) : bare_path);
         if (p.rfind("/~/", 0) == 0) p = p.substr(3);
         if (p.empty()) p = ".";
@@ -323,8 +319,6 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
             return nullptr;
         }
     }
-    // Keep a short, harmless extension (.log, .gz, ...); the analysis looks
-    // at the content anyway.
     std::string ext = ".log";
     const size_t dot = s->name_.rfind('.');
     if (dot != std::string::npos && s->name_.size() - dot <= 6) {
@@ -363,10 +357,6 @@ std::string Source::last_error() const {
     return last_error_;
 }
 
-// ---------------------------------------------------------------------------
-// Transfers
-// ---------------------------------------------------------------------------
-
 Source::CurlResult Source::run_curl(const std::string& extra_config,
                                     const std::function<bool(const char*, size_t)>& sink) {
     const bool http = scheme_ == "http" || scheme_ == "https";
@@ -382,7 +372,7 @@ Source::CurlResult Source::run_curl(const std::string& extra_config,
     if (scheme_ == "ftps") cfg += "ssl-reqd\n";
     cfg += extra_config;
     platform::ProcessSpec spec;
-    // -q first: no ~/.curlrc. The status code comes last on stderr.
+    // -q first or ~/.curlrc gets read
     spec.args = {program_.u8string(), "-q", "-sS", "-K", "-", "-w", "%{stderr}\n%{response_code}\n"};
     spec.input = cfg;
     CurlResult r;
@@ -425,9 +415,9 @@ std::string Source::curl_error(const CurlResult& r) const {
 int Source::run_sftp(const std::string& command, std::string& errors,
                      const std::function<bool(const char*, size_t)>& out) {
     platform::ProcessSpec spec;
-    // BatchMode=no before -b: sftp adds BatchMode=yes for -b, and ssh takes
-    // the first value given, so passwords can still be asked for (by us).
-    spec.args = {program_.u8string(), "-q", "-oBatchMode=no", "-oStrictHostKeyChecking=accept-new",
+    // BatchMode=no has to come before -b, ssh takes the first value. otherwise no
+    // password prompts. INFO: see ssh.cpp
+    spec.args = {program_.u8string(), "-oLogLevel=INFO", "-oBatchMode=no", "-oStrictHostKeyChecking=accept-new",
                  "-oNumberOfPasswordPrompts=1", "-oConnectTimeout=20", "-oServerAliveInterval=15", "-b", "-"};
     if (!port_.empty()) {
         spec.args.push_back("-P");
@@ -439,37 +429,40 @@ int Source::run_sftp(const std::string& command, std::string& errors,
     const std::string self = platform::self_path().u8string();
     spec.env = {{"SSH_ASKPASS", self}, {"SSH_ASKPASS_REQUIRE", "force"}, {"FASTLOG_ASKPASS", "1"}};
     if (!password_.empty()) spec.env.push_back({"FASTLOG_ASKPASS_SECRET", password_});
-    if (!std::getenv("DISPLAY")) spec.env.push_back({"DISPLAY", ":0"}); // older ssh only asks askpass with one
+    if (!std::getenv("DISPLAY")) spec.env.push_back({"DISPLAY", ":0"}); // older ssh only uses askpass with DISPLAY set
     if (out) return platform::run_process(spec, out, errors, &cancel_);
     return platform::run_process(spec, [](const char*, size_t) { return true; }, errors, &cancel_);
 }
 
-namespace {
-
-// * and ? (any run of characters, one character).
+// iterative, the recursive one was exponential on *a*a*a*b
 bool wildcard(const char* p, const char* s) {
-    for (; *p; ++p, ++s) {
+    const char* star = nullptr;
+    const char* resume = nullptr;
+    while (*s) {
         if (*p == '*') {
-            while (p[1] == '*') ++p;
-            if (!p[1]) return true;
-            for (; *s; ++s) {
-                if (wildcard(p + 1, s)) return true;
-            }
+            star = p++;
+            resume = s;
+        } else if (*p && (*p == '?' || *p == *s)) {
+            ++p;
+            ++s;
+        } else if (star) {
+            p = star + 1;
+            s = ++resume;
+        } else {
             return false;
         }
-        if (!*s || (*p != '?' && *p != *s)) return false;
     }
-    return !*s;
+    while (*p == '*') ++p;
+    return !*p;
 }
 
-// The files of a directory listing ("ls -l" style, also the DOS style of
-// IIS FTP): names of regular files and links, not of folders.
+// ls -l style plus the DOS style IIS FTP sends. files and links only
 std::vector<std::string> listed_files(const std::string& text) {
     std::vector<std::string> out;
     for (std::string l : lines_of(text)) {
         if (!l.empty() && l.back() == '\r') l.pop_back();
         if (l.empty()) continue;
-        std::vector<std::pair<size_t, size_t>> f; // fields: start, end
+        std::vector<std::pair<size_t, size_t>> f;
         size_t i = 0;
         const bool dos = std::isdigit(static_cast<unsigned char>(l[0])) != 0;
         const size_t before_name = dos ? 3 : 8;
@@ -486,8 +479,8 @@ std::vector<std::string> listed_files(const std::string& text) {
             if (l.compare(f[2].first, 5, "<DIR>") == 0) continue;
         } else {
             const char type = l[0];
-            if (type != '-' && type != 'l') continue; // folders, devices
-            if (type == 'l') name = name.substr(0, name.find(" -> "));
+            if (type != '-' && type != 'l') continue;
+            if (type == 'l') name.resize(std::min(name.size(), name.find(" -> ")));
         }
         name = name.substr(name.rfind('/') + 1); // sftp lists "dir/name"
         if (name.empty() || name[0] == '.') continue;
@@ -495,6 +488,8 @@ std::vector<std::string> listed_files(const std::string& text) {
     }
     return out;
 }
+
+namespace {
 
 std::string percent_encode(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
@@ -522,7 +517,7 @@ std::vector<std::string> Source::list(std::string& error) {
     };
     if (kind_ == Kind::Sftp) {
         std::string errors;
-        // "@": no echo of the command
+        // @ = no echo
         if (run_sftp("@ls -l " + sftp_quote(remote_path_), errors, sink) != 0) {
             error = sftp_error(errors);
             if (contains(errors, "not found")) error = host_ + ": folder not found: " + remote_path_;
@@ -568,37 +563,103 @@ std::string Source::sftp_error(const std::string& errors) const {
     if (contains(errors, "not found")) return where + "file not found: " + remote_path_;
     if (contains(errors, "Connection refused")) return where + "connection refused (no SSH server on that port?)";
     if (contains(errors, "timed out")) return where + "no answer (timeout)";
+    if (contains(errors, "Connection closed by") || contains(errors, "Connection reset") ||
+        contains(errors, "kex_exchange_identification")) {
+        return where + "the server closed the connection (overloaded, or this address is blocked?); try again";
+    }
     for (const std::string& l : lines_of(errors)) {
         if (l != "Connection closed" && l.rfind("sftp>", 0) != 0) return where + l;
     }
     if (cancel_) return where + "stopped";
-    // ssh says no more than this when the password was refused.
     if (contains(errors, "Connection closed")) return where + "login failed or connection closed by the server";
     return where + "transfer failed";
 }
 
+uint64_t Source::remote_size() {
+    std::string text;
+    auto sink = [&](const char* p, size_t n) {
+        if (text.size() < 65536) text.append(p, n);
+        return true;
+    };
+    uint64_t size = UINT64_MAX;
+    if (kind_ == Kind::Sftp) {
+        std::string errors;
+        if (run_sftp("@ls -ln " + sftp_quote(remote_path_), errors, sink) != 0) return UINT64_MAX;
+        for (const std::string& l : lines_of(text)) {
+            if (l.empty() || l[0] != '-') continue;
+            size_t i = 0, field = 0;
+            while (i < l.size() && field < 4) {
+                while (i < l.size() && l[i] != ' ') ++i;
+                while (i < l.size() && l[i] == ' ') ++i;
+                ++field;
+            }
+            if (i < l.size() && std::isdigit(static_cast<unsigned char>(l[i]))) size = std::strtoull(l.c_str() + i, nullptr, 10);
+            break;
+        }
+        return size;
+    }
+    // Content-Length (FTP reports SIZE that way too)
+    if (run_curl("head\n", sink).rc != 0) return UINT64_MAX;
+    for (const std::string& l : lines_of(text)) {
+        if (l.size() > 15 && (l.compare(0, 15, "Content-Length:") == 0 || l.compare(0, 15, "content-length:") == 0)) {
+            size = std::strtoull(l.c_str() + 15, nullptr, 10); // last one wins (redirects)
+        }
+    }
+    return size;
+}
+
+bool Source::room_for(uint64_t need, std::string& error) const {
+    const uint64_t free = platform::free_space(local_.parent_path());
+    if (free == UINT64_MAX || (free > kMinFreeBytes && free - kMinFreeBytes >= need)) return true;
+    error = host_ + ": " + name_ + " is " + size_text(need) + ", but only " + size_text(free) +
+            " are free here (" + size_text(kMinFreeBytes) +
+            " stays free).";
+    if (kind_ == Kind::Sftp) {
+        const std::string path = remote_path_.empty() || remote_path_[0] != '/' ? "/~/" + remote_path_ : remote_path_;
+        error += " Analyze it on the server instead: ssh://" + (user_.empty() ? "" : user_ + "@") + host_ +
+                 (port_.empty() ? "" : ":" + port_) + path;
+    }
+    return false;
+}
+
 bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& progress) {
+    const uint64_t expected = remote_size();
+    if (expected != UINT64_MAX && !room_for(expected, error)) return false;
+    std::atomic<bool> disk_full{false};
+    auto check_space = [&] {
+        if (platform::free_space(local_.parent_path()) < kMinFreeBytes) {
+            disk_full = true;
+            cancel_ = true;
+        }
+    };
+    auto full_error = [&] {
+        cancel_ = false;
+        error = host_ + ": stopped copying " + name_ + ": this computer's disk is almost full (" +
+                size_text(kMinFreeBytes) + " stays free)";
+        return false;
+    };
     if (kind_ == Kind::Sftp) {
         std::atomic<bool> done{false};
-        std::thread ticker;
-        if (progress) {
-            ticker = std::thread([&] {
-                while (!done) {
-                    progress(file_size_or_0(local_));
-                    platform::sleep_ms(250);
-                }
-            });
-        }
-        // sftp (on Windows) can't write a file that is open for reading. The
-        // first copy goes straight to the temporary file, as nothing reads
-        // it yet; later ones go to a separate file that is copied over.
+        std::thread ticker([&] {
+            for (int k = 0; !done; ++k) {
+                if (progress) progress(file_size_or_0(local_));
+                if (k % 2 == 0) check_space();
+                platform::sleep_ms(250);
+            }
+        });
+        // windows sftp can't write a file that's open for reading -> first copy goes
+        // straight to temp, later ones to a side file that gets copied over
         const bool direct = !fetched_;
         const std::filesystem::path target = direct ? local_ : new_temp_file(".part");
         std::string errors;
         const int rc = run_sftp("get " + sftp_quote(remote_path_) + " " + sftp_quote(slashed(target)), errors);
         done = true;
-        if (ticker.joinable()) ticker.join();
+        ticker.join();
         bool ok = rc == 0;
+        if (disk_full) {
+            if (!direct) remove_temp_file(target);
+            return full_error();
+        }
         if (!ok) error = sftp_error(errors);
         if (!direct) {
             if (ok) {
@@ -622,6 +683,10 @@ bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& 
     auto last = std::chrono::steady_clock::now();
     bool write_failed = false;
     const CurlResult r = run_curl("", [&](const char* p, size_t n) {
+        if ((got >> 26) != ((got + n) >> 26)) {
+            check_space();
+            if (disk_full) return false;
+        }
         if (!out.write(p, n)) {
             write_failed = true;
             return false;
@@ -635,6 +700,7 @@ bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& 
         return true;
     });
     out.close();
+    if (disk_full) return full_error();
     if (write_failed) {
         error = "can't write a temporary file: " + out.describe_error();
         return false;
@@ -667,7 +733,7 @@ bool Source::expand(std::string& error) {
 }
 
 bool Source::fetch(std::string& error, const std::function<void(uint64_t)>& progress, unsigned idle_ms) {
-    if (listing_) { // every file; those that could be copied are there even if one failed
+    if (listing_) {
         if (!expand(error)) return false;
         uint64_t done = 0;
         std::string first_error;
@@ -730,12 +796,9 @@ Source::Change Source::update(std::string& error) {
     }
 
     if (kind_ == Kind::Sftp) {
-        // reget continues a download after the bytes the local file already
-        // has; it only looks at its size. So it gets a placeholder that takes
-        // no disk space, kOverlap bytes shorter than the copy: the bytes
-        // fetched again must still match (else the file was replaced by
-        // another one), what follows is appended to the copy. reget refuses
-        // if the server's file is now shorter (rotated, truncated).
+        // reget only looks at the local size. so: sparse placeholder kOverlap bytes
+        // shorter than the copy, the overlap has to match or it's a different file.
+        // refuses if the remote got shorter. yes this is a hack
         const uint64_t k = std::min(have, kOverlap);
         const uint64_t start = have - k;
         const std::string tail = read_part(local_, start, static_cast<size_t>(k));
@@ -755,7 +818,7 @@ Source::Change Source::update(std::string& error) {
                 error = sftp_error(errors);
             }
         } else if (file_size_or_0(part) < have || read_part(part, start, static_cast<size_t>(k)) != tail) {
-            result = full_copy(error, {}) ? Change::Replaced : Change::Failed; // shorter now, or another file
+            result = full_copy(error, {}) ? Change::Replaced : Change::Failed;
         } else {
             platform::OutputFile app;
             uint64_t added = 0;
@@ -770,9 +833,7 @@ Source::Change Source::update(std::string& error) {
         return result;
     }
 
-    // HTTP/FTP: ask for the last kOverlap bytes we have plus what follows.
-    // If those bytes still match, append the rest; otherwise the file was
-    // replaced and is copied again.
+    // re-request the last kOverlap bytes + the rest, mismatch = replaced, copy again
     const uint64_t k = std::min(have, kOverlap);
     const uint64_t start = have - k;
     const std::string tail = read_part(local_, start, static_cast<size_t>(k));
@@ -798,14 +859,12 @@ Source::Change Source::update(std::string& error) {
     if (write_failed) {
         error = "can't write a temporary file";
     } else if ((http && r.code == 416) || (!http && r.rc == 36)) {
-        // Asked for more than there is: the file got shorter.
         result = full_copy(error, {}) ? Change::Replaced : Change::Failed;
     } else if (r.rc != 0) {
         error = curl_error(r);
     } else {
         const uint64_t body = file_size_or_0(part);
-        // 206 (or FTP): the body starts at `start`. 200: the server ignored
-        // the range and sent the whole file.
+        // 200 = server ignored the range and sent everything
         const uint64_t at = http && r.code == 200 ? start : 0;
         if (body >= at + k && read_part(part, at, static_cast<size_t>(k)) == tail) {
             platform::OutputFile app;
@@ -823,10 +882,6 @@ Source::Change Source::update(std::string& error) {
     remove_temp_file(part);
     return result;
 }
-
-// ---------------------------------------------------------------------------
-// Live mode
-// ---------------------------------------------------------------------------
 
 void Source::start_live(unsigned interval_ms) {
     if (kind_ == Kind::Stdin) {
@@ -862,7 +917,7 @@ void Source::stop_live() {
         std::lock_guard<std::mutex> lock(pump_mu_);
         pump_stop_ = true;
     }
-    cancel_ = true; // a transfer under way is stopped
+    cancel_ = true;
     const auto ps = parts();
     for (const auto& p : ps) p->cancel_ = true;
     pump_cv_.notify_all();
@@ -873,10 +928,6 @@ void Source::stop_live() {
     last_error_.clear();
 }
 
-// ---------------------------------------------------------------------------
-// askpass
-// ---------------------------------------------------------------------------
-
 bool askpass_requested() {
     const char* v = std::getenv("FASTLOG_ASKPASS");
     return v && *v;
@@ -884,7 +935,7 @@ bool askpass_requested() {
 
 int askpass_main(const std::vector<std::string>& args, bool terminal) {
     const std::string prompt = args.empty() ? std::string("Password: ") : args[0];
-    // Only passwords and passphrases; never answer a yes/no question (host keys).
+    // never answer yes/no questions (host keys)
     if (contains(prompt, "yes/no") || contains(prompt, "fingerprint")) return 1;
     if (!contains(prompt, "password") && !contains(prompt, "passphrase") && !contains(prompt, "pin")) return 1;
     const char* secret = std::getenv("FASTLOG_ASKPASS_SECRET");

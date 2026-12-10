@@ -8,19 +8,14 @@ namespace fastlog::inspect {
 
 namespace {
 
-// Longest part of a single line that is inspected; the rest of a longer
-// line is counted but not searched.
+// rest of a longer line is counted, not searched
 constexpr size_t kMaxLineBytes = 1 << 20;
-// Distinct error/warning groups tracked per chunk; beyond that, new kinds of
-// lines are still counted by level but not grouped.
+// more kinds than this: still counted, just not grouped
 constexpr size_t kMaxGroupsPerChunk = 20000;
-// Characters of a line that go into its group pattern.
 constexpr size_t kGroupTextBytes = 240;
-// Time buckets kept before they are made coarser (minute -> hour -> day).
+// minute -> hour -> day
 constexpr size_t kMaxTimeBuckets = 100000;
-// Distinct groups a merged result tracks (the largest are kept at the end).
 constexpr size_t kMaxGroupsMerged = 200000;
-// Criteria with more terms than this don't fit the per-line bit masks.
 constexpr size_t kMaxTerms = 64;
 
 constexpr uint32_t error_keyword_mask() {
@@ -36,7 +31,7 @@ inline bool is_word_byte(unsigned char c) noexcept {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
 }
 
-// Is p[pos] right after a terminal color code ("\x1b[31mERROR")?
+// "\x1b[31mERROR"
 inline bool after_color(const char* p, size_t pos) noexcept {
     if (pos < 3 || p[pos - 1] != 'm') return false;
     for (size_t k = pos - 1; k > 0 && pos - k < 10; --k) {
@@ -52,27 +47,26 @@ inline bool is_whole_word(const char* p, size_t len, size_t pos, size_t wlen) no
     return left && right;
 }
 
-// Is the level word at p[pos, pos + wlen) the line's level field, rather
-// than a word in the message? (It is already known to be a whole word.)
+// level field or just a word in the message?
 bool is_level_token(const char* p, size_t len, size_t pos, size_t wlen) noexcept {
     bool upper = true;
     for (size_t i = 0; i < wlen; ++i) {
         if (p[pos + i] >= 'a' && p[pos + i] <= 'z') { upper = false; break; }
     }
-    if (upper) return true; // ERROR, WARN, INFO
-    if (pos == 0 || after_color(p, pos)) return true; // "error: ...", "Info  ...", colored
+    if (upper) return true; // ERROR, WARN
+    if (pos == 0 || after_color(p, pos)) return true; // "error: ...", colored
     const char l = p[pos - 1];
     if (std::strchr("[<(\"'=|", l)) return true; // [error] <warn> level=info "level":"debug"
     const size_t after = pos + wlen;
     if (after >= len) return false;
     const char r = p[after];
-    if (std::strchr("]>)\"'|:", r)) return true; // " error: ..."
+    if (std::strchr("]>)\"'|:", r)) return true;
     if (r == '\t') return true;
     if (r == ' ' && after + 1 < len && (p[after + 1] == ' ' || p[after + 1] == '\t')) return true; // column layout
     return false;
 }
 
-// "no error", "0 errors", "without error": not a problem.
+// "no error", "0 errors" are fine
 bool is_negated(const char* p, size_t pos) noexcept {
     static const char* const kNeg[] = {"no ", "0 ", "zero ", "without ", "non-"};
     for (const char* n : kNeg) {
@@ -95,8 +89,7 @@ inline bool starts_with(const char* p, size_t len, const char* s) noexcept {
     return len >= k && std::memcmp(p, s, k) == 0;
 }
 
-// "java.io.IOException: ...", "ValueError: ...", "Exception in thread ...":
-// the last line(s) of a stack trace.
+// "java.io.IOException: ...", "ValueError: ..." = end of a stack trace
 bool exception_like(const char* p, size_t len) noexcept {
     if (starts_with(p, len, "Exception in thread")) return true;
     size_t i = 0;
@@ -107,15 +100,12 @@ bool exception_like(const char* p, size_t len) noexcept {
            id.find("Throwable") != std::string_view::npos;
 }
 
-// A line of a Go panic's goroutine dump: "goroutine 1 [running]:",
-// "main.main()", "created by main.start in goroutine 1", "exit status 2".
-// (The file lines below each function start with a tab.)
+// go panic goroutine dump. the file lines below start with a tab
 bool go_trace_line(const char* p, size_t len) noexcept {
     if (len && p[len - 1] == '\r') --len;
     if (starts_with(p, len, "goroutine ") || starts_with(p, len, "created by ") || starts_with(p, len, "exit status ") ||
         starts_with(p, len, "[signal ") || starts_with(p, len, "...additional frames"))
         return true;
-    // package.Function(args) or package.(*Type).Method(...)
     if (len < 4 || p[len - 1] != ')') return false;
     const void* open = std::memchr(p, '(', len);
     const void* dot = std::memchr(p, '.', len);
@@ -149,11 +139,8 @@ inline void put_utf8(std::string& s, uint32_t cp) {
     }
 }
 
-// Literals that mark where some formats keep their level (Query::kShape).
-// 0, 1: see LineClass; from 2 on: level abbreviations in brackets
-// (Serilog "[10:00:00 ERR]", MySQL "[Note]"), with their levels below; from
-// kPgFirst on: PostgreSQL's "LOG:" (its info level) and the lines that add
-// to the message before them ("DETAIL:", "HINT:", ...), matched with case.
+// where some formats keep their level. from kPgFirst on it's postgres
+// ("LOG:", "DETAIL:", "HINT:" ...), case sensitive
 const char* const kShapeLiterals[] = {"HTTP/", "\"level\":", "ERR]", "WRN]", "INF]", "DBG]", "FTL]",
                                       "VRB]", "TRC]", "CRT]", "NOTE]",
                                       "LOG:  ", "DETAIL:  ", "HINT:  ", "STATEMENT:  ", "CONTEXT:  ", "QUERY:  "};
@@ -162,18 +149,16 @@ constexpr Level kAbbrevLevels[] = {Level::Error, Level::Warning, Level::Info,  L
 constexpr uint32_t kPgFirst = 2 + static_cast<uint32_t>(std::size(kAbbrevLevels));
 static_assert(std::size(kShapeLiterals) == kPgFirst + 6, "one level per abbreviation, then PostgreSQL");
 
-// Level field and keywords of a line, from the hits of level words and
-// keywords in it.
 struct LineClass {
-    Level level = Level::None;    // level field
+    Level level = Level::None;
     bool has_field = false;
     size_t level_pos = 0;
     uint32_t keywords = 0;
-    size_t http_pos = SIZE_MAX;   // "HTTP/" (access logs: the status code follows the request)
-    size_t json_level_pos = SIZE_MAX; // "\"level\":" (JSON logs with numeric levels)
-    size_t abbrev_pos = SIZE_MAX; // "ERR]", "[Note]" ...
+    size_t http_pos = SIZE_MAX; // access logs, status follows
+    size_t json_level_pos = SIZE_MAX; // pino/bunyan numeric levels
+    size_t abbrev_pos = SIZE_MAX;
     uint32_t abbrev_idx = 0;
-    size_t pg_pos = SIZE_MAX;     // PostgreSQL "LOG:  ", "DETAIL:  " ...
+    size_t pg_pos = SIZE_MAX; // postgres
     uint32_t pg_idx = 0;
 
     Level keyword_level() const noexcept {
@@ -187,7 +172,7 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
         const size_t rel = hits[i].pos - hit_base;
         const Literal& lit = lits[hits[i].literal];
         const size_t wlen = lit.text.size();
-        if (rel + wlen > len) continue; // would run into the line break
+        if (rel + wlen > len) continue;
         const uint32_t idx = Query::index_of(lit.tag);
         switch (Query::kind_of(lit.tag)) {
             case Query::kLevelWord:
@@ -202,7 +187,7 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
                 const Keyword& k = kKeywords[idx];
                 if (k.word_start && rel > 0 && is_word_byte(static_cast<unsigned char>(p[rel - 1]))) break;
                 if (k.word_end && rel + wlen < len && is_word_byte(static_cast<unsigned char>(p[rel + wlen]))) break;
-                if (idx == 0 && is_negated(p, rel)) break; // "error"
+                if (idx == 0 && is_negated(p, rel)) break;
                 c.keywords |= 1u << idx;
                 break;
             }
@@ -223,7 +208,6 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
     }
 }
 
-
 inline bool dig(char c) noexcept { return c >= '0' && c <= '9'; }
 
 Level letter_level(char c) noexcept {
@@ -238,9 +222,8 @@ Level letter_level(char c) noexcept {
     }
 }
 
-// The status of an IIS (W3C) log line with the default fields: the line
-// starts with "2024-05-01 10:00:00 " and ends with sc-status, sc-substatus,
-// sc-win32-status and time-taken. 0 if it isn't one.
+// IIS (W3C) default fields: ends with sc-status sc-substatus sc-win32-status time-taken.
+// 0 if it isn't one
 int iis_status(const char* p, size_t len) noexcept {
     if (len < 40 || !dig(p[0]) || p[4] != '-' || p[7] != '-' || p[10] != ' ' || p[13] != ':' || p[16] != ':' ||
         p[19] != ' ')
@@ -260,15 +243,10 @@ int iis_status(const char* p, size_t len) noexcept {
     return (p[col] - '0') * 100 + (p[col + 1] - '0') * 10 + (p[col + 2] - '0');
 }
 
-// Levels that are given by where they are in the line rather than by a
-// level word: the letter of glog/klog ("E0501 10:00:00.123 ...") and of
-// Android logcat ("05-01 10:00:00.123  1234  1234 E Tag: ..."), the
-// priority of syslog ("<11>..."), the status of an access log line
-// ("GET / HTTP/1.1" 500), numeric JSON levels ("level":50, pino/bunyan),
-// .NET console ("fail: ..."), and abbreviations in brackets ("[10:00:00 ERR]"
-// Serilog, "[Note]" MySQL). The letters of glog and logcat take precedence
-// over level words further on (they are the format's own level field); the
-// rest only apply to lines without a level word.
+// levels that come from the position instead of a word: glog/klog letter,
+// logcat, syslog <prio>, access log status, numeric json levels, .NET "fail:",
+// serilog [ERR], mysql [Note]. glog/logcat win over level words, the rest only
+// count if there's no level word at all.
 void shape_level(const char* p, size_t len, LineClass& c) noexcept {
     auto set = [&](Level l, size_t pos) {
         c.level = l;
@@ -281,7 +259,7 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
         return;
     }
     if (len > 22 && p[2] == '-' && p[5] == ' ' && p[8] == ':' && p[11] == ':' && dig(p[0]) && dig(p[3]) && dig(p[6])) {
-        // logcat threadtime: date, time, pid, tid, level letter
+        // logcat: date time pid tid level
         size_t i = 14;
         if (i < len && p[i] == '.') ++i;
         while (i < len && dig(p[i])) ++i;
@@ -304,7 +282,7 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
         }
     }
     if (c.has_field) return;
-    if (c.pg_pos != SIZE_MAX && c.pg_idx == 0) return set(Level::Info, c.pg_pos); // PostgreSQL "LOG:  "
+    if (c.pg_pos != SIZE_MAX && c.pg_idx == 0) return set(Level::Info, c.pg_pos); // postgres "LOG:  "
     if (const int st = iis_status(p, len)) {
         return set(st >= 500 ? Level::Error : st >= 400 ? Level::Warning : Level::Info, 0);
     }
@@ -314,7 +292,6 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
         if (std::memcmp(p, "trce", 4) == 0) return set(Level::Trace, 0);
     }
     if (c.http_pos != SIZE_MAX) {
-        // "HTTP/1.1" 500 ...
         size_t i = c.http_pos + 5;
         while (i < len && (dig(p[i]) || p[i] == '.')) ++i;
         if (i + 5 < len && p[i] == '"' && p[i + 1] == ' ' && dig(p[i + 2]) && dig(p[i + 3]) && dig(p[i + 4]) &&
@@ -333,7 +310,7 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
         }
     }
     if (len > 3 && p[0] == '<' && dig(p[1])) {
-        // syslog priority: facility * 8 + severity
+        // facility * 8 + severity
         size_t i = 1;
         int v = 0;
         while (i < len && i < 4 && dig(p[i])) v = v * 10 + (p[i++] - '0');
@@ -341,12 +318,10 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
             const int sev = v % 8;
             const Level l = sev <= 2 ? Level::Fatal : sev == 3 ? Level::Error : sev == 4 ? Level::Warning
                             : sev == 7 ? Level::Debug : Level::Info;
-            // Many programs log everything as "notice"/"info": there the
-            // words of the message say more.
+            // lots of stuff logs everything as notice/info, the message says more
             if (sev <= 4 || !c.keywords) return set(l, 0);
         }
     }
-    // [10:00:00 ERR], [ERR], [Note]
     if (c.abbrev_pos != SIZE_MAX) {
         const size_t b = c.abbrev_pos;
         if (b > 0 && (p[b - 1] == '[' || p[b - 1] == ' ')) return set(kAbbrevLevels[c.abbrev_idx], b);
@@ -360,7 +335,7 @@ bool smart_sensitive(const std::string& s, CaseMode mode, bool is_regex) {
         case CaseMode::Smart: break;
     }
     for (size_t i = 0; i < s.size(); ++i) {
-        if (is_regex && s[i] == '\\') { // \D \W \S \B \A \Z are not capitals
+        if (is_regex && s[i] == '\\') { // \D \W \S etc aren't capitals
             ++i;
             continue;
         }
@@ -372,10 +347,6 @@ bool smart_sensitive(const std::string& s, CaseMode mode, bool is_regex) {
 void drop_empty(std::vector<std::string>& v) { v.erase(std::remove(v.begin(), v.end(), std::string()), v.end()); }
 
 } // anonymous namespace
-
-// ===========================================================================
-// Query
-// ===========================================================================
 
 Query::Query(Options o) : opt_(std::move(o)) {
     if (opt_.default_year == 0) opt_.default_year = current_year();
@@ -394,8 +365,7 @@ Query::Query(Options o) : opt_(std::move(o)) {
         if (!re.compile(p, !smart_sensitive(p, opt_.case_mode, true), err) && error_.empty()) {
             error_ = "regex '" + p + "': " + err;
         }
-        // A regex whose matches all start with a fixed text of 3+ bytes is
-        // only tried where that text occurs (much less work per line).
+        // regex with a fixed 3+ byte prefix: only try it where the prefix is
         regex_prefix_.push_back(re.prefix().size() >= 3);
         regex_has_req_.push_back(regex_prefix_.back() || !re.required().empty());
         regexes_.push_back(std::move(re));
@@ -441,7 +411,6 @@ Query::Query(Options o) : opt_(std::move(o)) {
     selects_ = text_criteria_ || opt_.min_level != Level::None || opt_.all_lines || time_filter;
     needs_times_ = time_filter || opt_.match_times;
 
-    // Can lines without an anchor literal be skipped unseen?
     bool anchored = true;
     if (!opt_.search.empty() || !opt_.regex.empty()) {
         for (bool has : regex_has_req_) anchored = anchored && has;
@@ -451,10 +420,6 @@ Query::Query(Options o) : opt_(std::move(o)) {
     sparse_ = !opt_.line_stats && text_criteria_ && anchored && opt_.min_level == Level::None && !opt_.all_lines &&
               !time_filter && !opt_.timeline && !opt_.groups;
 }
-
-// ===========================================================================
-// Highlighter
-// ===========================================================================
 
 Highlighter::Highlighter(const Query& q) : q_(q) {
     for (size_t i = 0; i < q.regexes().size(); ++i) res_.push_back(std::make_unique<RegexSearcher>(q.regexes()[i]));
@@ -499,10 +464,6 @@ std::vector<std::pair<size_t, size_t>> Highlighter::spans(const char* p, size_t 
     return merged;
 }
 
-// ===========================================================================
-// ChunkInspector
-// ===========================================================================
-
 ChunkInspector::ChunkInspector(const Query& q, uint64_t file_size)
     : q_(q), file_size_(file_size), year_(q.options().default_year) {
     r_.enabled = true;
@@ -526,7 +487,6 @@ void ChunkInspector::feed(const char* p, size_t n, uint64_t file_off) {
         if (carry_.size() < kMaxLineBytes) carry_.append(p, std::min(k, kMaxLineBytes - carry_.size()));
         carry_len_ += k;
         if (!nl) return;
-        // The line is complete.
         uint64_t full = carry_len_;
         const bool cr = k > 0 ? p[k - 1] == '\r' : (!carry_.empty() && carry_.back() == '\r');
         if (cr) {
@@ -538,7 +498,6 @@ void ChunkInspector::feed(const char* p, size_t n, uint64_t file_off) {
         start = k + 1;
         if (start >= n) return;
     }
-    // Complete lines end at the last '\n' of the block; the rest is carried.
     size_t last = n;
     while (last > start && p[last - 1] != '\n') --last;
     if (last > start) process_region(p + start, last - start, file_off + start);
@@ -596,7 +555,6 @@ void ChunkInspector::seed(const char* p, size_t n, bool starts_at_line) {
     ChunkInspector tmp(plain, file_size_);
     tmp.feed(p + s, n - s, 0);
     entry_ = tmp.entry_;
-    // the time of the open entry is needed if this query looks at times
     if (q_.needs_times() && entry_.open && entry_.time == kNoTime) entry_.time = entry_.last_time;
 }
 
@@ -676,8 +634,7 @@ void ChunkInspector::process_region(const char* p, size_t n, uint64_t file_off) 
         pos = end + 1;
     }
     if (q_.options().timeline) {
-        // Range of times: the first and last line of every block is enough
-        // (logs are written in order); problem lines add theirs anyway.
+        // first + last line per block is enough for the range (logs are in order)
         const char* e = static_cast<const char*>(std::memchr(p, '\n', n));
         note_time(parse_line_time(p, e ? static_cast<size_t>(e - p) : n, year_));
         note_time(parse_line_time(p + last_start, n - last_start, year_));
@@ -689,8 +646,8 @@ void ChunkInspector::process_sparse(const char* p, size_t n, uint64_t file_off) 
     q_.sparse_matcher().find(p, n, hits_);
     const Hit* h = hits_.data();
     const Hit* const hend = h + hits_.size();
-    size_t counted = 0;          // newlines before this offset are counted
-    uint64_t line_no = r_.lines; // lines before `counted`
+    size_t counted = 0;
+    uint64_t line_no = r_.lines;
     while (h != hend) {
         const size_t pos = h->pos;
         size_t ls = pos;
@@ -715,7 +672,7 @@ void ChunkInspector::sparse_line(const char* p, size_t len, uint64_t file_off, u
     bool excluded = false;
     if (!text_selected(p, len, hits, nhits, hit_base, &excluded) || excluded) return;
     r_.selected++;
-    // Level and time are only needed for lines that are kept (-c: none).
+    // level/time only needed for kept lines (-c keeps none)
     if (!wants_store()) return;
     line_hits_.clear();
     q_.level_matcher().find(p, len, line_hits_);
@@ -747,7 +704,6 @@ bool ChunkInspector::text_selected(const char* p, size_t len, const Hit* hits, s
                 if (!opt.whole_word || is_whole_word(p, len, rel, wlen)) *excluded = true;
                 break;
             case Query::kRegexReq:
-                // Prefix literal: the match can only start right here.
                 if (!q_.regex_prefix_[idx]) regex_seen |= 1ull << idx;
                 else if (!any && searcher(idx).matches_at(p, len, rel)) any = true;
                 break;
@@ -806,15 +762,13 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
     shape_level(p, len, c);
     const Level kw_level = c.keyword_level();
 
-    // Does the line continue the entry above (stack trace, wrapped message)?
     bool cont = false;
-    bool gap = false; // a blank line that may lie inside the entry (Go panic)
+    bool gap = false; // blank line inside a go panic
     const bool blank = len == 0 || (len == 1 && p[0] == '\r');
     if (opt.multiline && entry_.open && !c.has_field) {
         if (blank) {
             gap = entry_.level >= Level::Warning;
         } else if (entry_.gap) {
-            // After a blank line only the goroutines of a Go panic go on.
             cont = entry_.level >= Level::Warning && go_trace_line(p, len) && (entry_.go || starts_with(p, len, "goroutine "));
         } else {
             const char c0 = p[0];
@@ -823,7 +777,7 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
             } else if (starts_with(p, len, "Caused by") || starts_with(p, len, "Suppressed:") || starts_with(p, len, "...")) {
                 cont = true;
             } else if (c.pg_pos != SIZE_MAX && c.pg_idx > 0) {
-                cont = true; // PostgreSQL "DETAIL:  ..." of the message above
+                cont = true; // postgres DETAIL of the line above
             } else if (entry_.level >= Level::Warning && exception_like(p, len)) {
                 cont = true;
             } else if (entry_.level >= Level::Warning && (entry_.go || starts_with(p, len, "goroutine ")) &&
@@ -856,7 +810,7 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
             }
         }
         if (gap) {
-            entry_.gap = true; // the entry stays open for the line after
+            entry_.gap = true;
         } else {
             entry_.open = opt.multiline && (c.has_field || ts_like || level >= Level::Warning);
             entry_.has_time = ts_like;
@@ -864,7 +818,7 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
             entry_.time = t;
             entry_.gap = entry_.go = false;
         }
-        if (t == kNoTime && q_.needs_times()) t = entry_.last_time; // unstructured line: time of the line above
+        if (t == kNoTime && q_.needs_times()) t = entry_.last_time; // no timestamp: use the one above
         if (level >= Level::Warning) {
             const uint64_t b = file_off / r_.pos_unit;
             auto& hist = level >= Level::Error ? r_.pos_errors : r_.pos_warnings;
@@ -884,7 +838,7 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
     if (opt.since != kNoTime || opt.until != kNoTime) {
         if (t == kNoTime) return;
         int64_t since = opt.since, until = opt.until;
-        if (is_time_of_day(t)) { // the log has no dates: compare the time of day
+        if (is_time_of_day(t)) { // no dates in this log, compare time of day
             since = time_of_day(since);
             until = opt.until == kNoTime ? kNoTime : time_of_day(opt.until);
         }
@@ -914,7 +868,6 @@ void ChunkInspector::count_time(int64_t t, Level level) {
     if (level >= Level::Error) tc->errors++;
     else tc->warnings++;
     if (r_.time_counts.size() > kMaxTimeBuckets) {
-        // Coarser buckets: minute -> hour -> day -> 30 days.
         r_.time_unit = unit == 60000 ? 3600000 : unit == 3600000 ? 86400000 : unit * 30;
         std::vector<TimeCount> old;
         old.swap(r_.time_counts);
@@ -935,8 +888,7 @@ void ChunkInspector::count_time(int64_t t, Level level) {
 }
 
 void ChunkInspector::add_group(const char* p, size_t len, size_t from, Level level, uint64_t file_off) {
-    // Normalize: every word that contains a digit becomes '#', runs of
-    // blanks become one space. Ids, times, sizes, addresses all collapse.
+    // words with a digit -> '#', whitespace runs -> one space. ids, times, sizes all collapse
     std::string s;
     s.reserve(kGroupTextBytes);
     const size_t end = std::min(len, from + kGroupTextBytes);
@@ -950,8 +902,7 @@ void ChunkInspector::add_group(const char* p, size_t len, size_t from, Level lev
                 ++j;
             }
             if (digit) {
-                // "blk_123" -> "blk_#", "0x7f3a" / "42" -> "#"; a minus sign
-                // directly in front belongs to the number ("blk_-123").
+                // blk_-123 -> blk_#
                 size_t d = i;
                 while (d < j && !(p[d] >= '0' && p[d] <= '9')) ++d;
                 if (d > i && p[d - 1] == '_') s.append(p + i, d - i);
@@ -1002,10 +953,6 @@ Result ChunkInspector::merge(std::vector<Result>&& chunks, uint64_t max_stored, 
     return m.finish(keep_groups);
 }
 
-// ===========================================================================
-// Position histogram
-// ===========================================================================
-
 uint64_t position_unit(uint64_t file_size) noexcept {
     uint64_t u = 1;
     while (u < (1ull << 62) && (file_size + u - 1) / u > static_cast<uint64_t>(kPositionBuckets)) u <<= 1;
@@ -1014,7 +961,6 @@ uint64_t position_unit(uint64_t file_size) noexcept {
 
 namespace {
 
-// Makes the buckets `unit` bytes wide (a multiple of the current width).
 void coarsen_positions(Result& r, uint64_t unit) {
     if (unit <= r.pos_unit) return;
     const uint64_t f = unit / r.pos_unit;
@@ -1035,11 +981,8 @@ PositionHistogram position_histogram(const Result& r, uint64_t file_size) {
     PositionHistogram h;
     if (file_size == 0) return h;
     const double col = static_cast<double>(file_size) / kHistogramBuckets;
-    // A stored bucket that spans several columns gives each its share of
-    // the lines, by overlap; what is left after rounding down goes to the
-    // columns with the largest remainders. So the counts stay whole lines
-    // (a single line is one bar, where most of its bucket is), and the
-    // total stays exact.
+    // split a wide bucket over its columns by overlap, leftovers go to the biggest
+    // remainders. keeps whole lines and the exact total. took me way too long
     auto spread = [&](uint32_t count, int c0, int c1, const double* share, std::array<uint32_t, kHistogramBuckets>& out) {
         if (!count) return;
         if (c0 == c1) {
@@ -1069,15 +1012,14 @@ PositionHistogram position_histogram(const Result& r, uint64_t file_size) {
         if (!r.pos_errors[i] && !r.pos_warnings[i]) continue;
         const double a = static_cast<double>(i) * static_cast<double>(r.pos_unit);
         if (a >= static_cast<double>(file_size)) {
-            // only possible if the file shrank: put it in the last column
+            // file shrank
             h.errors[kHistogramBuckets - 1] += r.pos_errors[i];
             h.warnings[kHistogramBuckets - 1] += r.pos_warnings[i];
             continue;
         }
         const double b = std::min(a + static_cast<double>(r.pos_unit), static_cast<double>(file_size));
         const int c0 = std::min(kHistogramBuckets - 1, static_cast<int>(a / col));
-        // Tiny files: a bucket can span more columns than `share` holds;
-        // it then counts in its first ones (a file of a few lines).
+        // tiny files, whatever
         const int c1 = std::min({kHistogramBuckets - 1, static_cast<int>((b - 1e-9) / col), c0 + 7});
         double share[8] = {};
         for (int c = c0; c <= c1; ++c) {
@@ -1089,10 +1031,6 @@ PositionHistogram position_histogram(const Result& r, uint64_t file_size) {
     }
     return h;
 }
-
-// ===========================================================================
-// ResultMerger
-// ===========================================================================
 
 ResultMerger::ResultMerger(uint64_t max_stored, MatchSink* sink) : max_stored_(max_stored), sink_(sink) {
     acc_.enabled = true;
@@ -1132,7 +1070,6 @@ void ResultMerger::add_time(const TimeCount& x) {
 
 void ResultMerger::add(Result&& c) {
     if (!any_) {
-        // The first part: positions and time unit as it has them.
         acc_.pos_unit = c.pos_unit;
         acc_.time_unit = c.time_unit;
         any_ = true;
@@ -1155,11 +1092,10 @@ void ResultMerger::add(Result&& c) {
     } else if (acc_.matches.size() < max_stored_ && !c.matches.empty()) {
         const size_t take = static_cast<size_t>(std::min<uint64_t>(c.matches.size(), max_stored_ - acc_.matches.size()));
         if (acc_.matches.empty() && base == 0 && take == c.matches.size()) {
-            acc_.matches = std::move(c.matches); // the first part: no copy
+            acc_.matches = std::move(c.matches); // no copy
         } else {
             const size_t from = acc_.matches.size();
-            // Grow by doubling, but never past max_stored: a full list is
-            // not twice its size.
+            // double, but never past max_stored
             if (from + take > acc_.matches.capacity()) {
                 const uint64_t want = std::max<uint64_t>(from + take, 2 * static_cast<uint64_t>(acc_.matches.capacity()));
                 acc_.matches.reserve(static_cast<size_t>(std::min<uint64_t>(want, max_stored_)));
@@ -1168,7 +1104,7 @@ void ResultMerger::add(Result&& c) {
             for (size_t i = from; i < acc_.matches.size(); ++i) acc_.matches[i].line += base;
         }
     }
-    std::vector<Match>().swap(c.matches); // free it now, not when the caller drops `c`
+    std::vector<Match>().swap(c.matches); // free it now
 
     acc_.grouped_lines += c.grouped_lines;
     for (Group& g : c.groups) {
@@ -1177,7 +1113,7 @@ void ResultMerger::add(Result&& c) {
             Group& o = acc_.groups[it->second];
             o.count += g.count;
             if (g.level > o.level) o.level = g.level;
-            continue; // `o` came from an earlier part: its first occurrence stays
+            continue;
         }
         if (acc_.groups.size() >= kMaxGroupsMerged) continue;
         g.first_line += base;

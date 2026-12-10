@@ -25,15 +25,10 @@ using platform::kReadBlockBytes;
 namespace {
 
 std::string to_utf8(const fs::path& p) {
-    auto u8 = p.u8string(); // never throws for unrepresentable chars, unlike string() on Windows
+    auto u8 = p.u8string(); // u8string doesn't throw on weird chars, string() does on windows
     return std::string(u8.begin(), u8.end());
 }
 
-// ---------------------------------------------------------------------------
-// Which files count as text in a directory scan
-// ---------------------------------------------------------------------------
-
-// Single shared table, used identically on Windows and Linux.
 constexpr const char* kTextExtensions[] = {
     ".txt", ".log", ".csv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
     ".md", ".markdown", ".ini", ".cfg", ".conf", ".config",
@@ -50,27 +45,16 @@ bool extension_is_known_text(std::string ext) {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Scheduling constants
-// ---------------------------------------------------------------------------
-
-// Below 4 MB, splitting a file costs more (boundary search, task overhead)
-// than it saves. Also the line between "large" and "small" files in
-// analyze_files.
+// below 4MB splitting isn't worth it
 constexpr uint64_t kSplitThresholdBytes = 4ull * 1024 * 1024;
 
-// Error/warning groups kept per file (most frequent first).
 constexpr size_t kKeepGroups = 500;
 
-// Bytes hashed for FileStats::head_hash.
 constexpr size_t kHeadBytes = 4096;
 
-// ~4 chunks per thread (slack for uneven chunks), but never below
-// kSplitThresholdBytes per chunk, and never above kMaxChunkBytes: the
-// results of a chunk (its selected lines) are held until the chunks
-// before it are done, so they must stay small even for a huge file.
+// ~4 chunks per thread, capped both ways. chunk results are held until the
+// earlier chunks are done, so they have to stay small
 constexpr uint64_t kMaxChunkBytes = 64ull * 1024 * 1024;
-// The same for chunks that store lines (see analyze_file).
 constexpr uint64_t kLineChunkBytes = 8ull * 1024 * 1024;
 
 size_t compute_chunk_count(uint64_t content_size, unsigned num_threads) noexcept {
@@ -82,10 +66,6 @@ size_t compute_chunk_count(uint64_t content_size, unsigned num_threads) noexcept
     return static_cast<size_t>(count);
 }
 
-// ---------------------------------------------------------------------------
-// Encoding detection
-// ---------------------------------------------------------------------------
-
 enum class TextMode { Bytes, Utf16LE, Utf16BE };
 
 struct Detected {
@@ -93,9 +73,7 @@ struct Detected {
     size_t bom_len = 0;
 };
 
-// BOM first; without one, UTF-16 is recognized by its NUL-byte pattern:
-// mostly-ASCII UTF-16 LE has a zero in (nearly) every odd byte and almost
-// none in even ones (BE: the reverse). Plain 8-bit text has no NULs at all.
+// no BOM: guess utf-16 from where the NULs are (LE = odd bytes)
 Detected sniff_encoding(const unsigned char* p, size_t n) noexcept {
     if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return {TextMode::Bytes, 3};
     if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) return {TextMode::Utf16LE, 2};
@@ -113,14 +91,7 @@ Detected sniff_encoding(const unsigned char* p, size_t n) noexcept {
     return {};
 }
 
-// ---------------------------------------------------------------------------
-// Range scanning
-// ---------------------------------------------------------------------------
-
-// Scans file bytes [begin, end) as one stream, reading kReadBlockBytes at a
-// time into `buf`. If `prefilled` > begin, `buf` already holds file bytes
-// [0, prefilled), so the first block isn't read twice. Returns false on a
-// read error (f.error() says which).
+// false on read error. if prefilled > begin, buf already holds [0, prefilled)
 bool scan_byte_range(InputFile& f, uint64_t begin, uint64_t end, char* buf, size_t prefilled,
                      kernel::ScanResult& r, inspect::ChunkInspector* ins, bool byte_stats) {
     kernel::ScanState st;
@@ -135,21 +106,18 @@ bool scan_byte_range(InputFile& f, uint64_t begin, uint64_t end, char* buf, size
         size_t want = static_cast<size_t>(std::min<uint64_t>(kReadBlockBytes, end - off));
         size_t got = f.read_at(off, buf, want);
         if (got) {
-            // Same block, still in cache: statistics, then line analysis.
             if (byte_stats) kernel::scan(buf, got, r, st);
             if (ins) ins->feed(buf, got, off);
         }
         off += got;
-        if (got < want) break; // file shrank, or read error
+        if (got < want) break; // shrunk under us, or read error
     }
     if (byte_stats) kernel::finish(r, st);
     if (ins) ins->finish();
     return f.error() == 0;
 }
 
-// The lines before `begin` decide whether a chunk starts inside an entry
-// (stack trace) and which time its first lines have: hand the chunk's
-// inspector the last 64 KB before it.
+// hand the inspector the 64K before the chunk so it knows if we're mid stacktrace
 void seed_chunk(InputFile& f, uint64_t data_start, uint64_t begin, inspect::ChunkInspector& ins) {
     constexpr uint64_t kSeedBytes = 64 * 1024;
     if (begin <= data_start) return;
@@ -159,9 +127,7 @@ void seed_chunk(InputFile& f, uint64_t data_start, uint64_t begin, inspect::Chun
     if (got == w.size()) ins.seed(w.data(), got, from == data_start);
 }
 
-// End of the last complete line in [begin, end): the offset just after
-// its line break, or `begin` if there is none. UTF-16 code units start at
-// data_start + 2k.
+// end of the last complete line in [begin, end), or begin
 uint64_t last_line_end(InputFile& f, uint64_t begin, uint64_t end, TextMode mode, uint64_t data_start) {
     const bool utf16 = mode != TextMode::Bytes;
     if (utf16 && (end - data_start) % 2) --end;
@@ -214,12 +180,8 @@ bool scan_utf16_range(InputFile& f, uint64_t begin, uint64_t end, bool big_endia
 
 } // anonymous namespace
 
-// Extension-less names (LICENSE, Makefile) and dotfiles (.gitignore)
-// are accepted on both platforms; otherwise the extension must be known.
-// Only ever called with a file NAME, never a path, so a dot in a
-// parent directory ("C:\v1.0\LICENSE") can't be taken for an extension.
-// Rotated and compressed logs count as what they were: "app.log.1",
-// "app.log.2024-05-01", "app.log.3.gz", "syslog.2.gz".
+// file NAMES only, never paths (C:\v1.0\LICENSE would break otherwise).
+// app.log.1, app.log.3.gz and friends count too
 bool is_text_file_name(const std::string& filename) {
     std::string name = filename;
     for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -233,10 +195,6 @@ bool is_text_file_name(const std::string& filename) {
         name.resize(dot);
     }
 }
-
-// ===========================================================================
-// analyze_file
-// ===========================================================================
 
 uint64_t head_hash(const char* p, size_t n) noexcept {
     uint64_t h = 1469598103934665603ull;
@@ -267,7 +225,6 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
     const fs::path os_path = platform::native_path(filepath);
     InputFile f;
     if (!f.open(os_path)) {
-        // An unreadable file is an error, not a silently empty result.
         result.status = FileStats::Status::OpenFailed;
         result.error_message = f.describe_error();
         return result;
@@ -275,6 +232,11 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
 
     const uint64_t size = f.size();
     result.total_bytes = size;
+    if (opt.cancel && opt.cancel->load()) {
+        result.status = FileStats::Status::ReadFailed;
+        result.error_message = "stopped";
+        return result;
+    }
     if (size == 0) {
         if (query) {
             result.insights.enabled = true;
@@ -283,9 +245,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
         return result;
     }
 
-    // First block: needed anyway, and enough for BOM / UTF-16 detection.
-    // For files up to 1 MiB (the vast majority in a directory scan) this
-    // single read is the only I/O.
+    // first block. for small files that's all the IO we ever do
     char* buf = thread_read_buffer();
     const size_t first = f.read_at(0, buf, static_cast<size_t>(std::min<uint64_t>(size, kReadBlockBytes)));
     if (first == 0 && f.error()) {
@@ -296,7 +256,6 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
     result.head_len = static_cast<uint32_t>(std::min<size_t>(first, kHeadBytes));
     result.head_hash = head_hash(buf, result.head_len);
 
-    // gzip: decompress into the temp directory and analyze that copy.
     if (first >= 2 && static_cast<unsigned char>(buf[0]) == 0x1F && static_cast<unsigned char>(buf[1]) == 0x8B) {
         if (opt.from > 0) {
             result.status = FileStats::Status::ReadFailed;
@@ -337,7 +296,6 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
     inspect::ResultMerger merger(max_stored, opt.sink);
 
     if (end <= begin) {
-        // Nothing (new) to analyze.
         if (query) {
             inspect::Result r;
             r.enabled = true;
@@ -359,14 +317,10 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
             ok = scan_byte_range(f, begin, end, buf, first, scan, ins.get(), byte_stats);
         }
         if (ins) merger.add(std::move(ins->result()));
+        if (opt.progress) *opt.progress += end - begin;
     } else {
-        // Large file: split [begin, end) into newline-snapped chunks (every
-        // chunk holds only complete lines, so per-chunk results simply add
-        // up) and scan them on the pool. Boundaries are found by reading a
-        // small window at each nominal split point.
-        // Chunks whose results hold lines (to print or to keep) are smaller,
-        // and fewer of them run ahead of the one handed over next: their
-        // results are what takes memory while the file is analyzed.
+        // big file: newline-snapped chunks on the pool, per-chunk results just add up.
+        // chunks that keep lines are smaller and fewer run ahead (that's what eats RAM)
         const bool holds_lines = query && (opt.sink || query->options().max_stored > 0);
         size_t chunk_count = compute_chunk_count(end - begin, pool.size());
         if (holds_lines) {
@@ -386,10 +340,8 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
             return end;
         });
 
-        // Chunks are handed to `merger` in file order as soon as the ones
-        // before them are done, and freed: what is held at any time is the
-        // results of at most `window_chunks` chunks, however large the
-        // file. A chunk task waits before it starts if it is that far ahead.
+        // parts go to merger in order and get freed right away. a task waits if it's
+        // window_chunks ahead
         struct Part {
             kernel::ScanResult r;
             bool ok = true;
@@ -401,13 +353,12 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
         const size_t window_chunks = holds_lines ? std::max<size_t>(4, pool.size() + pool.size() / 2)
                                                  : std::max<size_t>(8, static_cast<size_t>(pool.size()) * 4);
         std::vector<Part> parts(n);
-        std::mutex mu;               // parts[].ready, next
-        std::mutex emit_mu;          // held by the thread handing parts to `merger`
-        std::condition_variable cv;  // `next` advanced
+        std::mutex mu;
+        std::mutex emit_mu; // whoever is handing parts over
+        std::condition_variable cv;
         size_t next = 0;
         std::atomic<bool> stop_store{false};
-        // Opened handles not in use, for the next chunk: opening the file
-        // for every chunk costs time (virus scanners look at every open).
+        // reuse handles, opening one per chunk is slow (AV scanners...)
         std::mutex files_mu;
         std::vector<std::unique_ptr<InputFile>> idle_files;
 
@@ -422,9 +373,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
                 if (merger.storage_full()) stop_store.store(true, std::memory_order_relaxed);
             }
         };
-        // Hands over every part that is next in order. Only one thread at a
-        // time does; one that finds another at it leaves, and that one
-        // looks again before it stops, so no ready part is left behind.
+        // only one thread hands over at a time, the other one rechecks before leaving
         auto drain = [&] {
             for (;;) {
                 if (!emit_mu.try_lock()) return;
@@ -449,8 +398,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
             }
         };
 
-        // `buf` is not used past this point -- the calling thread runs
-        // chunk tasks too, and they reuse its thread-local buffer.
+        // don't use buf after this, chunk tasks on this thread reuse it
         pool.parallel_for(n, [&](size_t i) {
             {
                 std::unique_lock<std::mutex> lk(mu);
@@ -458,9 +406,11 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
             }
             Part p;
             const uint64_t a = bounds[i], b = bounds[i + 1];
-            if (b > a) try {
-                // Own handle per running chunk: a synchronous Windows handle
-                // serializes all I/O issued through it, which would defeat the point.
+            if (opt.cancel && opt.cancel->load()) {
+                p.ok = false;
+                p.error = "stopped";
+            } else if (b > a) try {
+                // one handle per chunk, sync handles serialize all IO on windows
                 std::unique_ptr<InputFile> file;
                 {
                     std::lock_guard<std::mutex> lk(files_mu);
@@ -493,8 +443,9 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
                     std::lock_guard<std::mutex> lk(files_mu);
                     idle_files.push_back(std::move(file));
                 }
+                if (opt.progress) *opt.progress += b - a;
             } catch (const std::exception& e) {
-                // Must still be marked ready, or the chunks after it wait forever.
+                // mark it ready anyway or everything after it hangs forever
                 p = Part();
                 p.ok = false;
                 p.error = e.what();
@@ -516,8 +467,6 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
         return result;
     }
 
-    // Encoding: BOM/UTF-16 decided above; for 8-bit text, the validator
-    // decides between ASCII, UTF-8, and "some 8-bit code page".
     uint64_t non_ascii_chars = scan.non_ascii_chars;
     if (det.mode == TextMode::Utf16LE) {
         result.encoding = FileStats::Encoding::UTF16LE;
@@ -527,7 +476,7 @@ FileStats Analyzer::analyze_file(const fs::path& filepath, ThreadPool& pool, con
         result.encoding = FileStats::Encoding::ASCII;
     } else if (scan.invalid_sequences == 0) {
         result.encoding = FileStats::Encoding::UTF8;
-        non_ascii_chars = scan.non_ascii_chars - scan.utf8_continuation; // characters, not bytes
+        non_ascii_chars = scan.non_ascii_chars - scan.utf8_continuation; // chars, not bytes
     } else {
         result.encoding = FileStats::Encoding::EightBit;
     }
@@ -551,10 +500,6 @@ std::vector<InputEntry> Analyzer::list_directory(const fs::path& dirpath, bool r
     return platform::list_directory(dirpath, recursive, display_prefix);
 }
 
-// ===========================================================================
-// Many files
-// ===========================================================================
-
 std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool,
                                                const inspect::Query* query, bool byte_stats) {
     AnalyzeOptions o;
@@ -565,17 +510,11 @@ std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& fi
 
 std::vector<FileStats> Analyzer::analyze_files(const std::vector<InputEntry>& files, ThreadPool& pool,
                                                const AnalyzeOptions& opt) {
-    // File- and intra-file parallelism are combined WITHOUT nesting one
-    // parallel_for inside another (the pre-rewrite per-file std::thread
-    // spawn inside a threaded directory scan caused num_threads^2
-    // thread blowup):
-    //   - Large files (>= kSplitThresholdBytes) run one at a time, biggest
-    //     first, each saturating the pool through its own chunking.
-    //   - Small files never chunk, so they all go through ONE flat
-    //     parallel_for, biggest first (LPT scheduling).
-    // Should a "small" file have grown past the threshold since listing,
-    // its analyze_file call nests a parallel_for inside a task -- safe,
-    // because a waiting ThreadPool thread helps drain the queue.
+    // don't nest parallel_for in parallel_for (had n^2 threads once, never again):
+    //  - big files one at a time, biggest first, each one chunked over the whole pool
+    //  - small files: one flat parallel_for, biggest first
+    // a small file that grew since listing nests anyway, that's fine, waiting pool
+    // threads help out
     std::vector<FileStats> results(files.size());
     std::vector<size_t> large_idx, small_idx;
     for (size_t i = 0; i < files.size(); ++i) {

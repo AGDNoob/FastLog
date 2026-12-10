@@ -21,13 +21,13 @@ bool word_byte(unsigned char c) noexcept {
 
 struct Node {
     enum Kind { Empty, Bytes, Cat, Alt, Rep, Assert } kind = Empty;
-    std::vector<ByteSeq> seqs; // Bytes: alternatives
+    std::vector<ByteSeq> seqs;
     std::vector<Node> kids;
-    int min = 0, max = -1;     // Rep; max -1 = unbounded
+    int min = 0, max = -1; // -1 = unbounded
     Regex::Op assert_op = Regex::kBol;
-    bool literal = false;      // Bytes matching exactly `lit`
-    bool lit_icase = false;    // ... with ASCII letters in either case
-    std::string lit;           // upper-cased if lit_icase
+    bool literal = false;
+    bool lit_icase = false;
+    std::string lit;
 };
 
 void normalize(CpRanges& r) {
@@ -89,11 +89,10 @@ int encode_utf8(uint32_t cp, uint8_t* b) {
     return 4;
 }
 
-// Code point range -> UTF-8 byte-range sequences (the usual splitting: a
-// range is cut until every byte position can vary independently).
+// codepoint range -> utf-8 byte ranges, the usual splitting
 void add_utf8(uint32_t lo, uint32_t hi, std::vector<ByteSeq>& out) {
     if (lo > hi) return;
-    if (lo <= 0xDFFF && hi >= 0xD800) { // no surrogates in UTF-8
+    if (lo <= 0xDFFF && hi >= 0xD800) { // no surrogates
         if (lo < 0xD800) add_utf8(lo, 0xD7FF, out);
         if (hi > 0xDFFF) add_utf8(0xE000, hi, out);
         return;
@@ -140,8 +139,7 @@ Node class_node(CpRanges r, bool negate, bool icase) {
     Node n;
     n.kind = Node::Bytes;
     for (const auto& x : r) add_utf8(x.first, x.second, n.seqs);
-    // Bytes of 8-bit (non-UTF-8) text: let "." and negated classes match
-    // them one by one rather than not at all.
+    // 8-bit text: let "." and negated classes eat those bytes
     if (negate) n.seqs.push_back({{0x80, 0xFF}});
     return n;
 }
@@ -239,7 +237,7 @@ private:
                 ++i_;
                 mx = 1;
             } else if (at('{')) {
-                // "{n}", "{n,}", "{n,m}"; anything else is a literal '{'
+                // anything that isn't {n} {n,} {n,m} is a literal '{'
                 const size_t save = i_;
                 ++i_;
                 if (!number(mn)) {
@@ -265,7 +263,7 @@ private:
             } else {
                 break;
             }
-            if (at('?')) ++i_; // lazy: same set of matching lines
+            if (at('?')) ++i_; // lazy, same lines match anyway
             else if (at('+')) return fail("possessive quantifiers are not supported");
             if (a.kind == Node::Empty || a.kind == Node::Assert) return fail("nothing to repeat");
             Node r;
@@ -279,7 +277,6 @@ private:
         return true;
     }
 
-    // One UTF-8 character of the pattern (invalid bytes stand for themselves).
     uint32_t next_char() {
         const auto c = static_cast<unsigned char>(s_[i_]);
         size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
@@ -313,8 +310,6 @@ private:
         return true;
     }
 
-    // After a backslash. Fills a class (cls_set) or a code point (cp), or
-    // an assertion (only when !in_class).
     enum class Esc { Char, Class, Assert, Error };
     Esc escape(bool in_class, uint32_t& cp, CpRanges& cls, Regex::Op& op) {
         if (i_ >= s_.size()) {
@@ -445,7 +440,7 @@ private:
     }
 
     bool bracket(Node& out) {
-        ++i_; // '['
+        ++i_;
         bool negate = false;
         if (at('^')) {
             negate = true;
@@ -515,7 +510,6 @@ private:
                         if (end == std::string_view::npos) return fail("bad group name");
                         i_ = end + 1;
                     } else {
-                        // flags: (?i) or (?i:...); (?-i) turns it off
                         bool on = true, set = icase_;
                         while (i_ < s_.size() && s_[i_] != ')' && s_[i_] != ':') {
                             if (s_[i_] == '-') on = false;
@@ -523,7 +517,7 @@ private:
                             else if (s_[i_] != 's' && s_[i_] != 'm' && s_[i_] != 'x') return fail("unknown flag");
                             ++i_;
                         }
-                        if (at(')')) { // applies to the rest of the enclosing group
+                        if (at(')')) {
                             ++i_;
                             icase_ = set;
                             if (set) any_icase_ = true;
@@ -667,7 +661,7 @@ private:
     std::vector<Regex::Inst>& p_;
 };
 
-// ---- required literals -----------------------------------------------------
+// required literals
 
 using LitSet = std::vector<std::string>;
 
@@ -748,8 +742,7 @@ bool Regex::compile(std::string_view pattern, bool ignore_case, std::string& err
     icase_lits_ = parser.any_icase();
     LitSet req;
     if (required_lits(root, req) && score(req) >= 2) required_ = std::move(req);
-    // Text every match starts with: the literal characters at the start
-    // of the pattern (stops at the first class, group, repeat or assertion).
+    // literal prefix of the pattern, stops at the first class/group/repeat
     prefix_.clear();
     prefix_icase_ = false;
     std::vector<const Node*> seq;
@@ -766,9 +759,7 @@ bool Regex::compile(std::string_view pattern, bool ignore_case, std::string& err
     return true;
 }
 
-// ===========================================================================
-// Lazy DFA
-// ===========================================================================
+// lazy DFA
 
 struct RegexSearcher::Dfa {
     static constexpr uint8_t kPrevWord = 1, kAtStart = 2;
@@ -830,9 +821,6 @@ struct RegexSearcher::Dfa {
         return starts[k];
     }
 
-    // Follows empty transitions from `pcs` (plus the start for an
-    // unanchored search) given what comes next; collects the byte-consuming
-    // instructions reached. Returns whether a match is reached.
     bool closure(const std::vector<uint32_t>& pcs, uint8_t flags, bool next_word, bool at_end) {
         ranges.clear();
         bool matched = false;
@@ -872,7 +860,7 @@ struct RegexSearcher::Dfa {
         return matched;
     }
 
-    // Transition of state s on byte class c: (next state << 1) | matched.
+    // (next << 1) | matched
     int step(int s, int c) {
         const int t = trans[static_cast<size_t>(s) * ncls + c];
         if (t >= 0) return t;
@@ -905,8 +893,7 @@ struct RegexSearcher::Dfa {
 
     bool dead(int s) const { return anchored && states[static_cast<size_t>(s)].pcs.empty(); }
 
-    // Can a match start with byte c (in this context)? Remembered per
-    // context and byte; a match that is empty counts.
+    // cached per context + byte
     bool can_start(bool at_start, bool prev_word, unsigned char c) {
         int8_t& v = first[(at_start ? 2 : 0) | (prev_word ? 1 : 0)][c];
         if (v < 0) {
@@ -970,9 +957,7 @@ bool RegexSearcher::find(const char* p, size_t n, size_t from, size_t* b, size_t
     if (!search_) search_ = std::make_unique<Dfa>(re_, false);
     const auto* u = reinterpret_cast<const unsigned char*>(p);
     if (from > n) return false;
-    // Where does the first match to end (at or after `from`) end? One pass
-    // of the search automaton; none: done. The leftmost match starts no
-    // later than that, so only starts up to there are tried.
+    // find where the first match ends, the leftmost start can't be after that
     size_t bound = n;
     {
         Dfa& sd = *search_;
@@ -989,7 +974,7 @@ bool RegexSearcher::find(const char* p, size_t n, size_t from, size_t* b, size_t
     Dfa& d = *anchored_;
     for (size_t s0 = from; s0 <= bound; ++s0) {
         const bool at0 = s0 == 0, pw = s0 > 0 && word_byte(u[s0 - 1]);
-        if (s0 < n && !d.can_start(at0, pw, u[s0])) continue; // no match starts with this byte
+        if (s0 < n && !d.can_start(at0, pw, u[s0])) continue;
         int s = d.start(at0, pw);
         int64_t last = -1;
         size_t i = s0;

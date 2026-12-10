@@ -7,26 +7,12 @@
 
 namespace fastlog::kernel {
 
-// Splits the byte range [begin, end) into up to `max_chunks` sub-ranges,
-// each starting right after a '\n' (the first one starts at `begin`), so
-// every chunk except possibly the last contains only complete,
-// self-terminated lines. No line -- and no "\r\n" pair or multi-byte UTF-8
-// sequence -- ever spans a chunk boundary, which is what lets per-chunk
-// scan results be merged by plain addition.
-//
-// `next_line_start(from)` must return the offset just past the first '\n'
-// at or after `from`, or `end` if there is none. Taking it as a callback
-// lets the same, tested logic run over an in-memory buffer (tests) and
-// over a file read in small windows (analyzer.cpp), where the file is
-// never mapped as a whole.
-//
-// Returns `max_chunks + 1` offsets: chunk i covers [result[i], result[i+1]).
-// A chunk with result[i] == result[i+1] is empty and should be skipped.
-//
-// A single monotonically-advancing cursor keeps the total newline search
-// O(size) even for pathological input (no newlines, one huge line): once
-// no further '\n' exists, every remaining boundary is filled with `end`
-// without searching the same remainder again.
+// splits [begin, end) right after '\n's so no line/CRLF/utf-8 sequence ever
+// crosses a chunk boundary -> chunk results can just be added up.
+// next_line_start is a callback so tests can run it on memory and the analyzer
+// on a file read in small windows.
+// returns max_chunks + 1 offsets, empty chunks (a == b) should be skipped.
+// single forward cursor so it stays O(size) even with no newlines at all
 template <class NextLineStart>
 std::vector<uint64_t> compute_chunk_bounds(uint64_t begin, uint64_t end, size_t max_chunks,
                                            NextLineStart&& next_line_start) {
@@ -38,7 +24,7 @@ std::vector<uint64_t> compute_chunk_bounds(uint64_t begin, uint64_t end, size_t 
     const uint64_t size = end - begin;
     uint64_t cursor = begin;
     for (size_t k = 1; k < max_chunks; ++k) {
-        // size*k/max_chunks without overflowing 64 bits for huge files.
+        // size*k/max_chunks without 64-bit overflow
         uint64_t nominal = begin + (size / max_chunks) * k + (size % max_chunks) * k / max_chunks;
         if (cursor < nominal) cursor = nominal;
         if (cursor >= end) {
@@ -56,7 +42,6 @@ std::vector<uint64_t> compute_chunk_bounds(uint64_t begin, uint64_t end, size_t 
     return starts;
 }
 
-// In-memory convenience overload over data[0..size).
 inline std::vector<uint64_t> compute_chunk_bounds(const char* data, size_t size, size_t max_chunks) {
     return compute_chunk_bounds(0, size, max_chunks, [&](uint64_t from) -> uint64_t {
         const void* p = std::memchr(data + from, '\n', size - from);

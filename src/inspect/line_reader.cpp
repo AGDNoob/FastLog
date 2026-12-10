@@ -51,10 +51,8 @@ bool LineReader::open(const std::filesystem::path& path, SourceEncoding enc, uin
 int LineReader::byte_at(uint64_t pos) {
     if (pos >= size_) return -1;
     if (pos < win_off_ || pos >= win_off_ + win_len_) {
-        // Mostly ahead of pos (lines are read forwards), some behind for
-        // prev_line_start.
         uint64_t start = pos >= kWindowBytes / 8 ? pos - kWindowBytes / 8 : 0;
-        start -= start % 2; // keep UTF-16 units aligned (data starts at an even offset)
+        start -= start % 2; // keep utf-16 aligned
         win_off_ = start;
         win_len_ = f_.read_at(start, win_.data(), static_cast<size_t>(std::min<uint64_t>(kWindowBytes, size_ - start)));
         if (pos >= win_off_ + win_len_) return -1;
@@ -104,10 +102,9 @@ std::string LineReader::text_at(uint64_t offset, size_t max_source_bytes, bool* 
     if (truncated) *truncated = false;
     const uint64_t limit = std::min<uint64_t>(size_, offset + max_source_bytes);
     if (unit_ == 1) {
-        // Whole runs out of the window at a time.
         uint64_t pos = offset;
         while (pos < limit) {
-            if (byte_at(pos) < 0) break; // loads the window holding pos
+            if (byte_at(pos) < 0) break;
             const size_t at = static_cast<size_t>(pos - win_off_);
             const size_t avail = static_cast<size_t>(std::min<uint64_t>(win_len_ - at, limit - pos));
             const char* b = win_.data() + at;
@@ -165,7 +162,7 @@ uint64_t LineReader::next_line_start(uint64_t offset) {
     for (uint64_t pos = offset; pos + unit_ <= size_; pos += unit_) {
         if (is_newline_at(pos)) {
             const uint64_t next = pos + unit_;
-            return next + unit_ <= size_ ? next : kNone; // nothing after the last line break
+            return next + unit_ <= size_ ? next : kNone;
         }
     }
     return kNone;
@@ -173,7 +170,6 @@ uint64_t LineReader::next_line_start(uint64_t offset) {
 
 uint64_t LineReader::prev_line_start(uint64_t offset) {
     if (offset <= data_start_) return kNone;
-    // offset - unit_ is the previous line's line break; search before it.
     uint64_t pos = offset - unit_;
     while (pos > data_start_) {
         pos -= unit_;

@@ -1,8 +1,5 @@
 #pragma once
 
-// Everything the command line version prints: statistics, matching lines
-// (with context), the --summary report, and JSON.
-
 #include "../inspect/inspector.hpp"
 #include "../inspect/line_reader.hpp"
 #include "../stats.hpp"
@@ -18,34 +15,32 @@
 namespace fastlog::cli {
 
 enum class Mode {
-    Stats,   // default: statistics + error/warning counts
-    Lines,   // print selected lines (search / level filter)
-    Count,   // number of selected lines per file
-    Files,   // names of files with selected lines
-    Summary, // levels, keywords, frequent errors, where they are
+    Stats, // default
+    Lines,
+    Count,
+    Files,
+    Summary,
 };
 
 struct Config {
     Mode mode = Mode::Stats;
     bool json = false;
     bool color = false;
-    bool multi_file = false;      // print file names in front of lines
-    bool only_matching = false;   // -o: print the matching parts, not whole lines
+    bool multi_file = false;
+    bool only_matching = false; // -o
     uint64_t max_count = UINT64_MAX;
-    unsigned before = 0, after = 0; // context lines
-    size_t top = 10;              // groups in the summary
-    // For highlighting hits in printed lines.
+    unsigned before = 0, after = 0;
+    size_t top = 10;
     const inspect::Query* query = nullptr;
-    // --baseline: group patterns known from an earlier run; others are "new".
+    // --baseline: patterns from an earlier run, everything else is "new"
     bool have_baseline = false;
     std::unordered_set<std::string> baseline;
 };
 
-// Buffered stdout writer (std::cout is slow for millions of lines).
+// std::cout is way too slow for millions of lines
 class Out {
 public:
     explicit Out(FILE* f) : f_(f) { buf_.reserve(1 << 16); }
-    // Collects into `s` instead (formatting on other threads).
     explicit Out(std::string* s) : f_(nullptr), str_(s) { buf_.reserve(1 << 16); }
     ~Out() { flush(); }
     Out& operator<<(std::string_view s) {
@@ -81,9 +76,7 @@ void print_stats(Out& out, const FileStats& s);
 void print_aggregate(Out& out, const std::vector<FileStats>& ok_files);
 void print_lines(Out& out, const FileStats& s, const Config& cfg);
 
-// Prints the selected lines of one file as the analysis finds them (it
-// hands them over in file order, see AnalyzeOptions::sink), so they need
-// not be kept in memory: the same output as print_lines.
+// streams lines as the analyzer hands them over (in order), nothing kept in memory
 class LinePrinter : public inspect::MatchSink {
 public:
     LinePrinter(Out& out, const Config& cfg, std::string filename);
@@ -91,14 +84,12 @@ public:
     void begin(const std::string& path_utf8, uint64_t data_start, int utf16) override;
     void open(const std::string& path_utf8, inspect::SourceEncoding enc, uint64_t data_start);
     void match(const inspect::Match& m) override;
-    // After the last match (prints its context lines).
     void finish();
 
 private:
     void print_pending(uint64_t next_line);
-    // Lines without context lines are collected in batches and formatted
-    // on several threads (reading each line back and highlighting it is
-    // most of the work for large outputs); they are written in order.
+    // no-context lines get formatted in batches on several threads (reading lines back
+    // + highlighting is most of the time on big outputs), written in order
     struct Batch;
     struct Workers;
     void submit();
@@ -118,10 +109,10 @@ private:
     bool failed_ = false;
     bool have_pending_ = false;
     inspect::Match pending_;
-    uint64_t last_printed_ = 0; // line number; 0 = nothing yet
+    uint64_t last_printed_ = 0; // 0 = nothing yet
     uint64_t count_ = 0;
 };
-// Matching lines of several files as one list, ordered by timestamp.
+// several files merged by timestamp
 void print_merged(Out& out, const std::vector<FileStats>& files, const Config& cfg);
 void print_summary(Out& out, const FileStats& s, const Config& cfg);
 void print_summary_total(Out& out, const std::vector<FileStats>& ok_files);

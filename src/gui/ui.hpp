@@ -1,8 +1,6 @@
 #pragma once
 
-// A small immediate-mode UI toolkit on top of Canvas: every frame the app
-// lays out and draws its widgets, and each widget call also handles the
-// input that concerns it (and returns e.g. "was clicked").
+// tiny immediate mode UI on top of Canvas
 
 #include "canvas.hpp"
 #include "window.hpp"
@@ -37,9 +35,9 @@ struct Theme {
 
 struct Input {
     int mx = -1, my = -1;
-    bool down = false;      // left button held
-    bool pressed = false;   // left button went down this frame
-    bool released = false;  // ... went up this frame
+    bool down = false;
+    bool pressed = false; // this frame
+    bool released = false;
     bool right_pressed = false;
     int clicks = 1;
     float wheel = 0;
@@ -50,10 +48,10 @@ struct Input {
         bool consumed = false;
     };
     std::vector<KeyEvent> keys;
-    std::string text;       // typed text this frame (UTF-8)
+    std::string text; // typed this frame
     bool text_consumed = false;
 
-    bool key(Key k, uint32_t mods = 0) { // takes a key press (exact modifiers)
+    bool key(Key k, uint32_t mods = 0) { // exact modifiers
         for (auto& e : keys) {
             if (!e.consumed && e.key == k && (e.mods & (kModCtrl | kModAlt | kModShift)) == mods) {
                 e.consumed = true;
@@ -67,8 +65,8 @@ struct Input {
 struct TextField {
     std::string text;
     size_t cursor = 0; // byte offset
-    bool select_all = false; // next typed text replaces everything
-    bool secret = false;     // a password: shown as dots, not copied
+    bool select_all = false;
+    bool secret = false; // dots, no copy
 };
 
 using Id = uint64_t;
@@ -86,7 +84,7 @@ public:
     int scale = 100;
     Id hot = 0, active = 0, focus = 0;
     Cursor cursor = Cursor::Arrow;
-    bool block = false;           // input blocked (a modal is open over this layer)
+    bool block = false; // a modal is open on top
     std::function<std::string()> get_clipboard;
     std::function<void(const std::string&)> set_clipboard;
 
@@ -99,17 +97,16 @@ public:
     const Font& title() const { return Font::get(FontRole::Title, scale); }
 
     bool hovering(const Rect& r) const { return !block && r.contains(in.mx, in.my); }
-    // Click = press and release on the same widget.
     bool clicked(Id id, const Rect& r);
 
     enum class ButtonKind { Normal, Primary, Ghost };
     bool button(Id id, const Rect& r, const std::string& label, ButtonKind kind = ButtonKind::Normal,
                 void (*icon)(Canvas&, const Rect&, Color) = nullptr);
     bool chip(Id id, const Rect& r, const std::string& label, bool active, Color dot = 0);
-    // Returns true when Enter was pressed in it.
+    // true on Enter
     bool text_field(Id id, const Rect& r, TextField& f, const std::string& placeholder,
                     void (*icon)(Canvas&, const Rect&, Color) = nullptr);
-    // Vertical scrollbar; `pos` is the first visible item, in [0, total - visible].
+    // pos in [0, total - visible]
     void scrollbar(Id id, const Rect& track, double& pos, double total, double visible);
     void tooltip_text(const std::string& s) { tooltip_ = s; }
     void end();
@@ -120,7 +117,7 @@ private:
     int drag_start_y_ = 0;
 };
 
-// Vector icons (drawn into r, in color c).
+// icons
 namespace icons {
 void logo(Canvas& c, const Rect& r);
 void search(Canvas& c, const Rect& r, Color col);

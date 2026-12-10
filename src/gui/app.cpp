@@ -20,11 +20,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Matches kept per file in the GUI: 32 bytes each, so ~64 MB at most.
+// 32 bytes each, ~64 MB max
 constexpr uint64_t kMaxRowsPerFile = 2'000'000;
-constexpr unsigned kRemoteIntervalMs = 2000; // live mode: how often remote files are looked at
-// Error/warning groups kept per file. More than are shown, so that live
-// updates, which add to them, count the groups of the whole file.
+constexpr unsigned kRemoteIntervalMs = 2000;
+// more than we show so live updates still count the whole file
 constexpr size_t kKeepGroups = 2000;
 
 std::string fmt_num(uint64_t n) {
@@ -70,6 +69,10 @@ inspect::SourceEncoding source_encoding(const FileStats& s) {
     }
 }
 
+std::string conn_key(const io::SshTarget& t) {
+    return (t.user.empty() ? "" : t.user + "@") + t.host + ":" + (t.port.empty() ? "22" : t.port);
+}
+
 const char* kernel_name() {
     switch (kernel::active_kernel()) {
         case kernel::Kernel::AVX2: return "AVX2";
@@ -78,11 +81,7 @@ const char* kernel_name() {
     }
 }
 
-} // anonymous namespace
-
-// ===========================================================================
-// Lifecycle / background analysis
-// ===========================================================================
+}
 
 App::App(unsigned threads) {
     unsigned n = threads ? threads : std::thread::hardware_concurrency();
@@ -113,6 +112,7 @@ void App::worker_loop() {
             job = std::move(pending_);
             running_ = true;
             running_append_ = job->append;
+            if (!job->append) cancel_job_ = false;
         }
         auto res = std::make_unique<Results>();
         res->paths = job->paths;
@@ -132,13 +132,50 @@ void App::worker_loop() {
         }
         try {
             std::vector<InputEntry> entries;
+            std::vector<FileStats> remote_files;
             const bool multi = job->paths.size() > 1;
             for (size_t k = 0; k < job->paths.size(); ++k) {
                 const std::string& p = job->paths[k];
+                if (k < job->ssh.size() && job->ssh[k]) {
+                    const io::SshTarget& t = *job->ssh[k];
+                    std::string err;
+                    auto conn = connection(t, true, err);
+                    if (!conn) {
+                        res->error = err;
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        remote_status_ = "Analyzing on " + t.host;
+                    }
+                    remote_done_ = 0;
+                    remote_total_ = 0;
+                    io::RemoteLogs::Analysis a;
+                    const bool ok = conn->analyze({t.path}, multi, job->options, job->complete_lines, kKeepGroups, a, err,
+                                                  &cancel_job_, [this](uint64_t done, uint64_t total) {
+                                                      remote_done_ = done;
+                                                      remote_total_ = total;
+                                                      if (win_) win_->wake();
+                                                  });
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        remote_status_.clear();
+                    }
+                    if (!ok) {
+                        if (!cancel_job_) res->error = err;
+                        continue;
+                    }
+                    if (!a.errors.empty()) res->error = t.host + ": " + a.errors.front();
+                    res->directory |= a.directory;
+                    for (auto& f : a.files) {
+                        f.remote = conn_key(t);
+                        if (multi) f.filename = t.host + ":" + f.filename;
+                        remote_files.push_back(std::move(f));
+                    }
+                    continue;
+                }
                 if (k < job->sources.size() && job->sources[k]) {
-                    // Standard input or a remote file: analyze the local copy,
-                    // after copying it (first time) or fetching what is new
-                    // (Analyze again; in live mode that happens in the background).
+                    // stdin/remote: analyze the local copy (fetch first if needed)
                     io::Source& src = *job->sources[k];
                     {
                         std::lock_guard<std::mutex> lock(mu_);
@@ -160,8 +197,8 @@ void App::worker_loop() {
                         downloading_.clear();
                     }
                     if (!ok) res->error = err;
-                    if (!src.fetched()) continue; // nothing to show
-                    if (src.is_listing()) { // a folder or pattern on a server: its files
+                    if (!src.fetched()) continue;
+                    if (src.is_listing()) { // folder/pattern on a server
                         res->directory = true;
                         for (const auto& part : src.parts()) {
                             if (part->fetched()) entries.push_back({part->local_path(), part->size(), multi ? part->display() : part->name()});
@@ -189,13 +226,15 @@ void App::worker_loop() {
                     entries.push_back({path, ec ? 0 : size, multi ? p : to_utf8(path.filename())});
                 }
             }
-            if (entries.size() > 1) res->directory = true;
+            if (entries.size() + remote_files.size() > 1) res->directory = true;
             const inspect::Query q(job->options);
             AnalyzeOptions o;
             o.query = &q;
             o.complete_lines = job->complete_lines;
             o.keep_groups = kKeepGroups;
+            o.cancel = &cancel_job_;
             res->files = Analyzer::analyze_files(entries, *pool_, o);
+            for (auto& f : remote_files) res->files.push_back(std::move(f));
             for (const auto& f : res->files) res->bytes += f.total_bytes;
         } catch (const std::exception& e) {
             res->error = e.what();
@@ -203,7 +242,8 @@ void App::worker_loop() {
         res->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         {
             std::lock_guard<std::mutex> lock(mu_);
-            ready_ = std::move(res);
+            // cancelled for a newer one, drop it
+            if (!(cancel_job_ && pending_)) ready_ = std::move(res);
             running_ = false;
         }
         if (win_) win_->wake();
@@ -214,20 +254,20 @@ inspect::Options App::current_options() const {
     inspect::Options o;
     if (!search_.text.empty()) {
         if (regex_) o.regex.push_back(search_.text);
-        else inspect::parse_search(search_.text, o); // words, "phrases", -not, a | b, field>=1
+        else inspect::parse_search(search_.text, o);
     }
     o.case_mode = case_sensitive_ ? inspect::CaseMode::Sensitive : inspect::CaseMode::Insensitive;
     o.whole_word = whole_word_;
-    o.since = range_since_; // dragged in the timeline
+    o.since = range_since_;
     o.until = range_until_;
     o.min_level = level_filter_ == 1 ? Level::Warning : level_filter_ == 2 ? Level::Error : Level::None;
-    // Nothing that selects lines (none, or only "-word"): every line, less those.
+    // nothing selects lines (or only -word): all lines minus those
     const bool selecting = !o.regex.empty() || !o.search.empty() || !o.all_of.empty() || !o.where.empty();
     o.all_lines = level_filter_ == 0 && !selecting;
     o.max_stored = kMaxRowsPerFile;
     o.groups = true;
-    o.timeline = true;    // the timeline shows time when the log has timestamps
-    o.match_times = true; // ... and needs the rows' times to jump to
+    o.timeline = true;
+    o.match_times = true;
     return o;
 }
 
@@ -240,21 +280,151 @@ void App::request_analysis() {
         inspect::Regex re;
         if (!re.compile(search_.text, !case_sensitive_, search_error_)) {
             dirty_ = true;
-            return; // shown in the list header; the old results stay
+            return; // old results stay
         }
     }
     auto_filter_ = false;
     auto job = std::make_unique<Job>();
     job->paths = paths_;
-    for (const std::string& p : paths_) job->sources.push_back(source_of(p));
+    for (const std::string& p : paths_) {
+        job->sources.push_back(source_of(p));
+        job->ssh.push_back(ssh_of(p));
+    }
     job->options = current_options();
     job->complete_lines = live_;
     {
         std::lock_guard<std::mutex> lock(mu_);
         pending_ = std::move(job);
         started_ = std::chrono::steady_clock::now();
+        if (running_ && !running_append_) cancel_job_ = true; // outdated
     }
     cv_.notify_all();
+}
+
+std::shared_ptr<io::SshTarget> App::ssh_of(const std::string& path) const {
+    const auto it = ssh_paths_.find(path);
+    return it == ssh_paths_.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<io::RemoteLogs> App::connection(const io::SshTarget& t, bool connect, std::string& error) {
+    const std::string key = conn_key(t);
+    {
+        std::lock_guard<std::mutex> lock(conns_mu_);
+        auto it = conns_.find(key);
+        if (it != conns_.end() && it->second->alive()) return it->second;
+    }
+    if (!connect) {
+        error = t.host + ": not connected";
+        return nullptr;
+    }
+    auto c = std::make_shared<io::RemoteLogs>();
+    const bool ok = c->connect(t, error, [this](const std::string& s) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            remote_status_ = s.empty() ? s : static_cast<char>(std::toupper(static_cast<unsigned char>(s[0]))) + s.substr(1);
+        }
+        if (win_) win_->wake();
+    });
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        remote_status_.clear();
+    }
+    if (!ok) return nullptr;
+    std::lock_guard<std::mutex> lock(conns_mu_);
+    conns_[key] = c;
+    return c;
+}
+
+std::shared_ptr<io::RemoteLogs> App::connection_of(const std::string& key) {
+    std::lock_guard<std::mutex> lock(conns_mu_);
+    auto it = conns_.find(key);
+    return it != conns_.end() && it->second->alive() ? it->second : nullptr;
+}
+
+std::shared_ptr<io::RemoteLogs> App::reconnect(const std::string& key, std::string& error) {
+    io::SshTarget t;
+    {
+        std::lock_guard<std::mutex> lock(conns_mu_);
+        auto it = conns_.find(key);
+        if (it == conns_.end()) {
+            error = "not connected";
+            return nullptr;
+        }
+        if (it->second->alive()) return it->second;
+        t = it->second->target();
+    }
+    return connection(t, true, error);
+}
+
+std::vector<std::string> App::texts_of(const FileStats& f, const std::vector<uint64_t>& offsets, uint32_t max_bytes,
+                                       std::vector<bool>* truncated) {
+    std::vector<std::string> out;
+    std::vector<bool> tr;
+    if (f.remote.empty()) {
+        ensure_reader();
+        for (uint64_t o : offsets) {
+            bool t = false;
+            out.push_back(reader_ ? reader_->text_at(o, max_bytes, &t) : std::string());
+            tr.push_back(t);
+        }
+    } else {
+        std::string err;
+        auto conn = connection_of(f.remote);
+        if (!conn) err = "not connected to the server (F5 connects again)";
+        if (!conn || !conn->texts(f.path_utf8, static_cast<int>(source_encoding(f)), f.data_start, offsets, max_bytes, out,
+                                  tr, err, 10000)) {
+            out.assign(offsets.size(), "(" + err + ")");
+            tr.assign(offsets.size(), false);
+        }
+    }
+    if (truncated) *truncated = std::move(tr);
+    return out;
+}
+
+void App::lines_around(const FileStats& f, uint64_t offset, unsigned before, unsigned after, std::vector<uint64_t>& prev,
+                       std::vector<uint64_t>& next) {
+    prev.clear();
+    next.clear();
+    if (!f.remote.empty()) {
+        std::string err;
+        auto conn = connection_of(f.remote);
+        if (conn) conn->around(f.path_utf8, static_cast<int>(source_encoding(f)), f.data_start, offset, before, after, prev, next, err);
+        return;
+    }
+    ensure_reader();
+    if (!reader_) return;
+    for (uint64_t o = offset; prev.size() < before;) {
+        o = reader_->prev_line_start(o);
+        if (o == inspect::LineReader::kNone) break;
+        prev.push_back(o);
+    }
+    for (uint64_t o = offset; next.size() < after;) {
+        o = reader_->next_line_start(o);
+        if (o == inspect::LineReader::kNone) break;
+        next.push_back(o);
+    }
+}
+
+void App::prefetch_rows(int64_t first, int64_t last) {
+    const FileStats* f = current_file();
+    const auto* m = matches();
+    if (!f || f->remote.empty() || !m || m->empty()) return;
+    ensure_reader();
+    first = std::clamp<int64_t>(first, 0, static_cast<int64_t>(m->size()));
+    last = std::clamp<int64_t>(last, first, static_cast<int64_t>(m->size()));
+    std::vector<uint64_t> want;
+    for (int64_t i = first; i < last; ++i) {
+        const uint64_t off = (*m)[static_cast<size_t>(i)].offset;
+        if (!text_cache_.count(off)) want.push_back(off);
+    }
+    if (want.empty()) return;
+    if (text_cache_.size() + want.size() > 5000) text_cache_.clear();
+    std::vector<bool> tr;
+    std::vector<std::string> got = texts_of(*f, want, 16 * 1024, &tr);
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+        if (tr[i]) got[i] += " \xE2\x80\xA6";
+        text_cache_[want[i]] = std::move(got[i]);
+    }
 }
 
 std::shared_ptr<io::Source> App::source_of(const std::string& path) const {
@@ -263,11 +433,25 @@ std::shared_ptr<io::Source> App::source_of(const std::string& path) const {
 }
 
 void App::open(const std::vector<std::string>& paths_in) {
-    // Standard input and URLs get a Source (a local copy); the path shown
-    // for them is the URL without a password.
     std::vector<std::string> paths;
     std::map<std::string, std::shared_ptr<io::Source>> keep;
+    std::map<std::string, std::shared_ptr<io::SshTarget>> keep_ssh;
     for (const std::string& p : paths_in) {
+        if (io::is_ssh_url(p)) {
+            auto t = std::make_shared<io::SshTarget>();
+            std::string err;
+            if (!io::parse_ssh_url(p, *t, err)) {
+                notify(err, true);
+                continue;
+            }
+            if (auto old = ssh_of(t->display)) { // keep the old password
+                if (t->password.empty()) t->password = old->password;
+                if (t->user.empty()) t->user = old->user;
+            }
+            keep_ssh[t->display] = t;
+            paths.push_back(t->display);
+            continue;
+        }
         if (!io::is_source(p)) {
             paths.push_back(p);
             continue;
@@ -296,6 +480,7 @@ void App::open(const std::vector<std::string>& paths_in) {
         if (!keep.count(k)) s->stop_live();
     }
     sources_ = std::move(keep);
+    ssh_paths_ = std::move(keep_ssh);
     source_errors_.clear();
     range_since_ = range_until_ = inspect::kNoTime;
     remote_open_ = false;
@@ -305,13 +490,12 @@ void App::open(const std::vector<std::string>& paths_in) {
     selected_ = -1;
     scroll_ = 0;
     side_scroll_ = 0;
-    // Big inputs open on "warnings and errors" -- that is what one looks
-    // for; if there are none, take_results() switches to all lines.
+    // big inputs start on warn+errors, take_results() falls back to all if there are none
     uint64_t total = 0;
     for (const std::string& p : paths) {
         std::error_code ec;
         const fs::path fp = fs::u8path(p);
-        if (source_of(p) || fs::is_directory(fp, ec)) total += 1ull << 30; // size not known yet
+        if (source_of(p) || ssh_of(p) || fs::is_directory(fp, ec)) total += 1ull << 30; // size unknown yet
         else total += fs::file_size(fp, ec);
     }
     level_filter_ = total > (1u << 20) ? 1 : 0;
@@ -322,7 +506,6 @@ void App::open(const std::vector<std::string>& paths_in) {
     browser_open_ = false;
     request_analysis();
     auto_filter_ = level_filter_ == 1;
-    // Live mode: remote copies are kept up to date; piped input is shown as it comes.
     bool piped = false;
     for (auto& [k, s] : sources_) {
         if (live_) s->start_live(kRemoteIntervalMs);
@@ -347,9 +530,17 @@ void App::take_results() {
         apply_append(*r);
         return;
     }
-    // A remote file that couldn't be copied: back to the dialog, with the reason.
+    // copy failed -> back to the dialog
     if (!r->error.empty()) {
         for (const std::string& p : r->paths) {
+            if (auto t = ssh_of(p)) {
+                std::string e;
+                if (connection(*t, false, e)) continue;
+                show_remote_dialog(t->display);
+                remote_user_.text = t->user;
+                remote_error_ = r->error;
+                break;
+            }
             const auto src = source_of(p);
             if (!src || src->fetched() || src->kind() == io::Source::Kind::Stdin) continue;
             show_remote_dialog(src->display());
@@ -362,7 +553,7 @@ void App::take_results() {
     std::string cur_name;
     if (same_paths && current_file()) cur_name = current_file()->filename;
     const bool first = !cur_ || !same_paths;
-    // A live refresh keeps the view; at the bottom it follows new lines.
+    // at the bottom it follows new lines
     const bool keep = keep_view_ && same_paths;
     keep_view_ = false;
     const auto* old_rows = matches();
@@ -382,7 +573,7 @@ void App::take_results() {
             if (cur_->files[i].filename == cur_name) file_idx_ = i;
         }
     } else if (cur_->directory) {
-        // Start with the file that has the most problems.
+        // start with the file with the most problems
         uint64_t best = 0;
         for (size_t i = 0; i < cur_->files.size(); ++i) {
             const uint64_t v = cur_->files[i].insights.errors() * 4 + cur_->files[i].insights.warnings();
@@ -434,7 +625,7 @@ bool App::analyzing() const {
 int App::tick_ms() const {
     if (busy() || search_pending_) return 50;
     if (live_ && cur_) return 500;
-    if (!notice_.empty()) return 1000; // to hide it again
+    if (!notice_.empty()) return 1000; // hide it again
     return -1;
 }
 
@@ -446,7 +637,7 @@ void App::wait_idle() {
                 if (!ready_) break;
             }
         }
-        take_results(); // may start another run (see auto_filter_)
+        take_results(); // may start another run
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 }
@@ -473,10 +664,6 @@ void App::notify(const std::string& s, bool error) {
     notice_at_ = std::chrono::steady_clock::now();
     dirty_ = true;
 }
-
-// ===========================================================================
-// Bookmarks, export, live mode
-// ===========================================================================
 
 std::map<uint64_t, uint64_t>& App::bookmarks() {
     static std::map<uint64_t, uint64_t> none;
@@ -511,7 +698,6 @@ void App::jump_bookmark(int dir) {
     auto& bm = bookmarks();
     if (!m || m->empty() || bm.empty()) return;
     const uint64_t here = selected_ >= 0 ? (*m)[static_cast<size_t>(selected_)].line : (dir > 0 ? 0 : UINT64_MAX);
-    // Nearest bookmark in that direction that is among the shown rows.
     if (dir > 0) {
         for (auto it = bm.upper_bound(here); it != bm.end(); ++it) {
             const int64_t row = row_of_offset(it->second);
@@ -534,7 +720,7 @@ void App::go_to_line(uint64_t line, uint64_t offset) {
         dirty_ = true;
         return;
     }
-    // Filtered out: show all lines, then select it.
+    // filtered out: switch to all lines first
     search_.text.clear();
     search_.cursor = 0;
     level_filter_ = 0;
@@ -542,8 +728,7 @@ void App::go_to_line(uint64_t line, uint64_t offset) {
     request_analysis();
 }
 
-// Writes the shown lines (as they are in the file, converted to UTF-8) to a
-// new file next to the log, or into the current folder if that fails.
+// next to the log, or cwd if that fails
 void App::export_lines() {
     const FileStats* f = current_file();
     const auto* m = matches();
@@ -553,6 +738,7 @@ void App::export_lines() {
     }
     ensure_reader();
     const fs::path src = fs::u8path(f->source_path_utf8.empty() ? f->path_utf8 : f->source_path_utf8);
+    const bool remote = !f->remote.empty();
     const std::time_t now = std::time(nullptr);
     std::tm tm{};
 #ifdef _WIN32
@@ -567,6 +753,17 @@ void App::export_lines() {
     const fs::path name = fs::u8path(stem + ".fastlog-" + stamp + ".txt");
     std::error_code ec;
     std::vector<fs::path> targets = {src.parent_path() / name, fs::current_path(ec) / name};
+    if (remote) { // remote: cwd, else home
+        const char* home = std::getenv(
+#ifdef _WIN32
+            "USERPROFILE"
+#else
+            "HOME"
+#endif
+        );
+        targets = {fs::current_path(ec) / name};
+        if (home && *home) targets.push_back(fs::u8path(home) / name);
+    }
     platform::OutputFile out;
     fs::path written;
     for (const fs::path& t : targets) {
@@ -582,12 +779,16 @@ void App::export_lines() {
     std::string buf;
     buf.reserve(1 << 20);
     bool ok = true;
-    for (const inspect::Match& mt : *m) {
-        buf += reader_->text_at(mt.offset, 1 << 20);
-        buf += '\n';
-        if (buf.size() >= (1 << 20)) {
-            ok = ok && out.write(buf.data(), buf.size());
-            buf.clear();
+    for (size_t i = 0; i < m->size() && ok; i += 4096) {
+        std::vector<uint64_t> offs;
+        for (size_t k = i; k < std::min(m->size(), i + 4096); ++k) offs.push_back((*m)[k].offset);
+        for (const std::string& t : texts_of(*f, offs, 1 << 20)) {
+            buf += t;
+            buf += '\n';
+            if (buf.size() >= (1 << 20)) {
+                ok = ok && out.write(buf.data(), buf.size());
+                buf.clear();
+            }
         }
     }
     ok = ok && out.write(buf.data(), buf.size());
@@ -601,15 +802,12 @@ void App::export_lines() {
     notify(msg);
 }
 
-// Live mode: once a second, look whether the files have changed. A file
-// that only grew is analyzed from where the last analysis stopped, and the
-// new lines are added to what is shown: the cost depends on how much was
-// written, not on the size of the file. A file that shrank or was replaced
-// (log rotation) is analyzed again from the start. While live, analyses
-// stop at the last line break: the line after it may still be written.
+// live: check once a second. grown -> analyze only the new part and append,
+// shrunk/replaced (rotation) -> start over. stops at the last newline because
+// the line after it might still be in progress
 void App::check_live() {
     if (!live_) return;
-    for (auto& [k, s] : sources_) { // a remote file that can't be reached for the moment
+    for (auto& [k, s] : sources_) {
         const std::string e = s->last_error();
         std::string& shown = source_errors_[k];
         if (e == shown) continue;
@@ -632,13 +830,31 @@ void App::check_live() {
     for (size_t i = 0; i < n && !full; ++i) {
         const FileStats& f = cur_->files[i];
         const std::string& p = f.source_path_utf8.empty() ? f.path_utf8 : f.source_path_utf8;
+        if (!f.remote.empty()) { // worker asks the server
+            if (!f.ok()) continue;
+            if (!cur_->complete_lines && f.insights.open_last_line) {
+                full = true;
+                break;
+            }
+            AppendItem it;
+            it.file = i;
+            it.path = p;
+            it.remote = f.remote;
+            it.compressed = f.compressed_bytes != 0;
+            it.from = f.analyzed_end;
+            it.old_size = f.compressed_bytes ? f.compressed_bytes : f.total_bytes;
+            it.head_hash = f.head_hash;
+            it.head_len = f.head_len;
+            it.entry = f.insights.end_entry;
+            job->items.push_back(std::move(it));
+            continue;
+        }
         std::error_code ec;
         const uint64_t size = fs::file_size(fs::u8path(p), ec);
-        if (ec) continue; // gone for the moment (being rotated): keep what is shown
+        if (ec) continue; // being rotated probably
         const uint64_t known = f.compressed_bytes ? f.compressed_bytes : f.total_bytes;
         if (size == known) continue;
-        // Analyze again from the start: compressed files, files that shrank,
-        // files whose last line was shown before it was complete.
+        // full rerun: gz, shrunk files, files whose last line was incomplete
         if (!f.ok() || f.compressed_bytes || size < known || (!cur_->complete_lines && f.insights.open_last_line)) {
             full = true;
             break;
@@ -666,15 +882,53 @@ void App::check_live() {
     cv_.notify_all();
 }
 
-// Worker thread: analyzes what was appended to the files of a live job.
 void App::run_append(const Job& job, Results& res) {
     res.append = true;
     res.complete_lines = true;
     try {
+        // remote sizes first, one request per server
+        std::map<std::string, std::vector<size_t>> by_server;
+        for (size_t i = 0; i < job.items.size(); ++i) {
+            if (!job.items[i].remote.empty()) by_server[job.items[i].remote].push_back(i);
+        }
+        std::vector<uint64_t> remote_size(job.items.size(), UINT64_MAX);
+        std::map<std::string, std::shared_ptr<io::RemoteLogs>> conns;
+        for (const auto& [key, idx] : by_server) {
+            std::string err;
+            auto conn = reconnect(key, err);
+            if (!conn) continue;
+            std::vector<std::string> paths;
+            for (size_t i : idx) paths.push_back(job.items[i].path);
+            std::vector<uint64_t> sizes;
+            if (!conn->sizes(paths, sizes, err)) continue;
+            for (size_t k = 0; k < idx.size(); ++k) remote_size[idx[k]] = sizes[k];
+            conns[key] = conn;
+        }
         const inspect::Query q(job.options);
-        for (const AppendItem& it : job.items) {
+        for (size_t i = 0; i < job.items.size(); ++i) {
+            const AppendItem& it = job.items[i];
+            if (!it.remote.empty()) {
+                const uint64_t size = remote_size[i];
+                if (size == UINT64_MAX || size == it.old_size) continue;
+                if (size < it.old_size || it.compressed) {
+                    res.need_full = true;
+                    return;
+                }
+                FileStats piece;
+                std::string err;
+                const auto r = conns[it.remote]->part(it.path, it.from, it.entry, it.head_len, it.head_hash, it.old_size,
+                                                      job.options, piece, err);
+                if (r == io::RemoteLogs::Part::NeedFull) {
+                    res.need_full = true;
+                    return;
+                }
+                if (r == io::RemoteLogs::Part::Failed) continue;
+                piece.remote = it.remote;
+                res.pieces.emplace_back(it.file, std::move(piece));
+                continue;
+            }
             const fs::path path = fs::u8path(it.path);
-            // Same first bytes as before? Otherwise the file was replaced.
+            // head hash changed = different file
             if (it.head_len) {
                 std::ifstream in(path, std::ios::binary);
                 std::string head(it.head_len, '\0');
@@ -714,11 +968,9 @@ FileStats::Encoding combine_encoding(FileStats::Encoding a, FileStats::Encoding 
 
 } // namespace
 
-// UI thread: adds the appended lines to what is shown. Rows only get added
-// at the end, so the selection and bookmarks stay where they are; a list
-// scrolled to its end follows the new lines.
+// rows only get appended so selection/bookmarks stay put
 void App::apply_append(Results& r) {
-    if (!cur_ || r.paths != cur_->paths) return; // for something no longer shown
+    if (!cur_ || r.paths != cur_->paths) return; // stale
     if (r.need_full) {
         keep_view_ = true;
         request_analysis();
@@ -757,7 +1009,6 @@ void App::toggle_live() {
     }
     notify(live_ ? "Live: new lines are added as the file grows" : "Live mode off");
     if (live_ || !cur_ || !cur_->complete_lines) return;
-    // While live, a last line without a line break was left out; show it.
     for (const FileStats& f : cur_->files) {
         if (f.ok() && !f.compressed_bytes && f.analyzed_end < f.total_bytes) {
             keep_view_ = true;
@@ -766,10 +1017,6 @@ void App::toggle_live() {
         }
     }
 }
-
-// ===========================================================================
-// Data access
-// ===========================================================================
 
 const FileStats* App::current_file() const {
     if (!cur_ || cur_->files.empty()) return nullptr;
@@ -784,6 +1031,14 @@ const std::vector<inspect::Match>* App::matches() const {
 void App::ensure_reader() {
     const FileStats* f = current_file();
     if (!f) return;
+    if (!f->remote.empty()) {
+        const std::string id = f->remote + "|" + f->path_utf8;
+        if (reader_path_ != id) text_cache_.clear();
+        reader_.reset();
+        reader_path_ = id;
+        reader_stale_ = false;
+        return;
+    }
     if (reader_path_ == f->path_utf8 && !reader_stale_) return;
     reader_ = std::make_unique<inspect::LineReader>();
     reader_->open(fs::u8path(f->path_utf8), source_encoding(*f), f->data_start);
@@ -795,11 +1050,14 @@ void App::ensure_reader() {
 const std::string& App::line_text(uint64_t offset) {
     auto it = text_cache_.find(offset);
     if (it != text_cache_.end()) return it->second;
+    const FileStats* f = current_file();
+    if (!f) return empty_;
     ensure_reader();
     if (text_cache_.size() > 5000) text_cache_.clear();
-    bool truncated = false;
-    std::string t = reader_->text_at(offset, 16 * 1024, &truncated);
-    if (truncated) t += " \xE2\x80\xA6";
+    std::vector<bool> truncated;
+    std::vector<std::string> got = texts_of(*f, {offset}, 16 * 1024, &truncated);
+    std::string t = got.empty() ? std::string() : std::move(got[0]);
+    if (!truncated.empty() && truncated[0]) t += " \xE2\x80\xA6";
     return text_cache_.emplace(offset, std::move(t)).first->second;
 }
 
@@ -822,11 +1080,9 @@ void App::scroll_to_row(int64_t row) {
 }
 
 void App::apply_group(const inspect::Group& g) {
-    // Search for the longest piece of the pattern without placeholders.
     std::string best, cur;
     for (size_t i = 0; i <= g.pattern.size(); ++i) {
         if (i == g.pattern.size() || g.pattern[i] == '#') {
-            // trim
             size_t a = cur.find_first_not_of(" :/.-_=[](),");
             size_t b = cur.find_last_not_of(" :/.-_=[](),");
             std::string t = a == std::string::npos ? "" : cur.substr(a, b - a + 1);
@@ -872,10 +1128,6 @@ void App::open_dialog(bool folder) {
     show_browser(start);
 }
 
-// ===========================================================================
-// Frame
-// ===========================================================================
-
 bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
     c_ = &canvas;
     dirty_ = false;
@@ -886,7 +1138,7 @@ bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
     const Theme& t = ui_.t;
     canvas.clear(t.bg);
 
-    // Search: re-run 300 ms after the last edit.
+    // rerun 300ms after the last keystroke
     if (search_.text != requested_search_ && !paths_.empty()) {
         if (!search_pending_) {
             search_pending_ = true;
@@ -991,17 +1243,12 @@ void App::handle_keys() {
     if (in.key(static_cast<Key>('S'), kModCtrl)) export_lines();
 }
 
-// ===========================================================================
-// Welcome
-// ===========================================================================
-
 void App::draw_welcome(const Rect& r) {
     Canvas& c = *c_;
     const Theme& t = ui_.t;
-    // soft glow
     const int cx = r.x + r.w / 2, cy = r.y + r.h / 2 - ui_.sc(40);
     {
-        // radial glow behind the logo, dithered so it shows no bands
+        // dithered, otherwise you see bands
         const Color glow = mix(t.accent, t.accent2, 0.4f);
         const int gy = cy - ui_.sc(40), rad = ui_.sc(300);
         const Rect box = Rect{cx - rad, gy - rad, 2 * rad, 2 * rad}.intersect(r);
@@ -1041,10 +1288,6 @@ void App::draw_welcome(const Rect& r) {
     c.text_in(ui_.sans(), {r.x, r.bottom() - ui_.sc(40), r.w, ui_.sc(20)}, info, t.faint, 1);
 }
 
-// ===========================================================================
-// Top bar / status bar
-// ===========================================================================
-
 void App::draw_topbar(const Rect& r) {
     Canvas& c = *c_;
     const Theme& t = ui_.t;
@@ -1055,7 +1298,6 @@ void App::draw_topbar(const Rect& r) {
     int x = r.x + ui_.sc(14) + logo + ui_.sc(10);
     x = c.text_in(ui_.title(), {x, r.y, ui_.sc(120), r.h}, "FastLog", t.text) + ui_.sc(18);
 
-    // buttons on the right
     const int bh = ui_.sc(32), by = r.y + (r.h - bh) / 2;
     int bx = r.right() - ui_.sc(14);
     const int rw = ui_.sc(36);
@@ -1085,7 +1327,6 @@ void App::draw_topbar(const Rect& r) {
     if (ui_.button(make_id("open-remote"), {bx, by, rw, bh}, "", Ui::ButtonKind::Normal, icons::server)) show_remote_dialog();
     if (ui_.hovering({bx, by, rw, bh})) ui_.tooltip_text("Open a log from a server: HTTP, FTP, SFTP (Ctrl+L)");
 
-    // path, as breadcrumb text
     std::string shown;
     for (size_t i = 0; i < paths_.size(); ++i) shown += (i ? "  \xC2\xB7  " : "") + paths_[i];
     const int pw = bx - x - ui_.sc(16);
@@ -1113,6 +1354,9 @@ void App::draw_status(const Rect& r) {
             if (!downloading_.empty()) {
                 what = "Copying " + downloading_ + "\xE2\x80\xA6";
                 if (download_bytes_ > 0) what += "  " + fmt_bytes(download_bytes_);
+            } else if (!remote_status_.empty()) {
+                what = remote_status_ + "\xE2\x80\xA6";
+                if (remote_total_ > 0) what += "  " + fmt_bytes(remote_done_) + " of " + fmt_bytes(remote_total_);
             }
         }
         x = c.text_in(ui_.sans(), {x + ui_.sc(20), r.y, ui_.sc(360), r.h}, what, t.text) + ui_.sc(16);
@@ -1122,9 +1366,17 @@ void App::draw_status(const Rect& r) {
         const double gbs = cur_->seconds > 0 ? cur_->bytes / cur_->seconds / 1e9 : 0;
         char speed[48] = "";
         if (cur_->bytes >= (8u << 20)) std::snprintf(speed, sizeof(speed), "  \xC2\xB7  %.2f GB/s", gbs);
-        std::snprintf(buf, sizeof(buf), "%s in %zu file%s  \xC2\xB7  %.0f ms%s  \xC2\xB7  %u threads  \xC2\xB7  %s",
+        std::string where = std::to_string(pool_->size()) + " threads  \xC2\xB7  " + kernel_name();
+        for (const FileStats& f : cur_->files) {
+            if (f.remote.empty()) continue;
+            const size_t at = f.remote.find('@'), colon = f.remote.rfind(':');
+            where = "analyzed on " + f.remote.substr(at == std::string::npos ? 0 : at + 1,
+                                                     colon == std::string::npos ? std::string::npos : colon - (at + 1));
+            break;
+        }
+        std::snprintf(buf, sizeof(buf), "%s in %zu file%s  \xC2\xB7  %.0f ms%s  \xC2\xB7  %s",
                       fmt_bytes(cur_->bytes).c_str(), cur_->files.size(), cur_->files.size() == 1 ? "" : "s",
-                      cur_->seconds * 1000, speed, pool_->size(), kernel_name());
+                      cur_->seconds * 1000, speed, where.c_str());
         x = c.text_in(ui_.sans(), {x, r.y, r.w / 2, r.h}, buf, t.dim);
         if (!cur_->error.empty()) c.text_in(ui_.sans(), {x + ui_.sc(16), r.y, r.w / 3, r.h}, cur_->error, t.error);
     }
@@ -1139,10 +1391,6 @@ void App::draw_status(const Rect& r) {
         c.text_in(ui_.sans(), {r.x, r.y, r.w - ui_.sc(12), r.h}, s, t.warn, 2);
     }
 }
-
-// ===========================================================================
-// Sidebar
-// ===========================================================================
 
 void App::draw_sidebar(const Rect& r) {
     Canvas& c = *c_;
@@ -1174,7 +1422,7 @@ void App::draw_sidebar(const Rect& r) {
         return;
     }
 
-    // ---- files (folder mode)
+    // files (folder mode)
     if (cur_->directory) {
         section("FILES  " + fmt_num(cur_->files.size()));
         const int rh = ui_.sc(28);
@@ -1227,7 +1475,7 @@ void App::draw_sidebar(const Rect& r) {
         c.pop_clip();
         return;
     }
-    // ---- file card
+    // file card
     c.text_in(ui_.bold(), {x, y, w, ui_.sc(20)}, f->filename, t.text);
     y += ui_.sc(22);
     if (!f->ok()) {
@@ -1242,7 +1490,7 @@ void App::draw_sidebar(const Rect& r) {
     c.text_in(ui_.sans(), {x, y, w, ui_.sc(18)}, f->encoding_str() + "  \xC2\xB7  " + f->line_ending_str(), t.faint);
     y += ui_.sc(28);
 
-    // ---- tiles
+    // tiles
     {
         const int gap = ui_.sc(10), th = ui_.sc(66), tw = (w - gap) / 2;
         auto tile = [&](const Rect& tr, const char* label, uint64_t v, Color col, int filter, bool warn_icon) {
@@ -1269,7 +1517,7 @@ void App::draw_sidebar(const Rect& r) {
         y += th + ui_.sc(8);
     }
 
-    // ---- levels
+    // levels
     section("LEVELS");
     {
         const Level order[] = {Level::Fatal, Level::Error, Level::Warning, Level::Info, Level::Debug, Level::Trace, Level::None};
@@ -1294,7 +1542,7 @@ void App::draw_sidebar(const Rect& r) {
         y += ui_.sc(22);
     }
 
-    // ---- bookmarks
+    // bookmarks
     {
         auto& bm = bookmarks();
         if (!bm.empty()) {
@@ -1332,7 +1580,7 @@ void App::draw_sidebar(const Rect& r) {
         }
     }
 
-    // ---- top issues
+    // top issues
     if (!r_in.groups.empty()) {
         section("TOP ISSUES");
         const size_t n = std::min<size_t>(r_in.groups.size(), 12);
@@ -1362,7 +1610,7 @@ void App::draw_sidebar(const Rect& r) {
         }
     }
 
-    // ---- keywords
+    // keywords
     std::vector<std::pair<uint64_t, int>> kws;
     for (int i = 0; i < inspect::kKeywordCount; ++i) {
         if (r_in.keyword_lines[i]) kws.push_back({r_in.keyword_lines[i], i});
@@ -1370,7 +1618,6 @@ void App::draw_sidebar(const Rect& r) {
     std::sort(kws.rbegin(), kws.rend());
     if (!kws.empty()) {
         section("KEYWORDS");
-        // flow layout of chips
         int cx = x;
         const int ch = ui_.sc(26);
         for (const auto& [v, i] : kws) {
@@ -1393,10 +1640,6 @@ void App::draw_sidebar(const Rect& r) {
     c.pop_clip();
 }
 
-// ===========================================================================
-// Toolbar: search + filters
-// ===========================================================================
-
 void App::draw_toolbar(const Rect& r) {
     Canvas& c = *c_;
     const Theme& t = ui_.t;
@@ -1404,7 +1647,6 @@ void App::draw_toolbar(const Rect& r) {
     const int h = ui_.sc(36), y = r.y + (r.h - h) / 2;
     int right = r.right() - ui_.sc(14);
 
-    // level chips (right side)
     struct ChipDef {
         const char* label;
         const char* short_label;
@@ -1412,7 +1654,7 @@ void App::draw_toolbar(const Rect& r) {
         Color dot;
     };
     ChipDef chips[] = {{"Errors", "Err", 2, t.error}, {"Warnings +", "Warn +", 1, t.warn}, {"All lines", "All", 0, 0}};
-    // narrow window: short labels, so the search field keeps some room
+    // narrow window: short labels so the search field doesn't get squashed
     int need = ui_.sc(14 + 10 + 36 + 6 + 36 + 6 + 36 + 12 + 14 + 260);
     for (const ChipDef& d : chips) need += ui_.sans().width(d.label) + ui_.sc(d.dot ? 42 : 32);
     if (need > r.w) {
@@ -1432,7 +1674,6 @@ void App::draw_toolbar(const Rect& r) {
     }
     right -= ui_.sc(10);
 
-    // match-case / whole-word toggles
     const int tw = ui_.sc(36);
     right -= tw;
     if (ui_.chip(make_id("word"), {right, y + ui_.sc(2), tw, h - ui_.sc(4)}, "W", whole_word_)) {
@@ -1460,14 +1701,12 @@ void App::draw_toolbar(const Rect& r) {
     const char* placeholder = regex_ ? "Regular expression (Ctrl+F)  \xE2\x80\x94  e.g. user=\\w+ .*denied"
                                      : "Search (Ctrl+F)  \xE2\x80\x94  e.g. timeout db   \"disk full\"   -debug   a | b   status>=500";
     if (ui_.text_field(make_id("search"), field, search_, placeholder, icons::search)) {
-        request_analysis(); // Enter: now
+        request_analysis();
     }
     if (search_.text != before) dirty_ = true;
 }
 
-// ===========================================================================
-// Timeline: when (or, without timestamps, where in the file) the problems are
-// ===========================================================================
+// timeline
 
 void App::draw_timeline(const Rect& r) {
     Canvas& c = *c_;
@@ -1478,7 +1717,6 @@ void App::draw_timeline(const Rect& r) {
     if (!f || !f->ok() || f->total_bytes == 0) return;
     const inspect::Result& res = f->insights;
     const auto* m = matches();
-    // Bars on top, a row of labels below them.
     const Font& small = ui_.sans();
     const int label_h = small.line_height();
     Rect bars = area.inset(ui_.sc(6), ui_.sc(4));
@@ -1489,8 +1727,7 @@ void App::draw_timeline(const Rect& r) {
         c.text_in(small, {bars.x + bars.w / 2, y, bars.w / 2, label_h}, right, t.faint, 2);
     };
 
-    // Draws one column: warnings on top of errors, sqrt scale so small
-    // clusters stay visible next to a big one.
+    // sqrt scale so small clusters don't disappear next to a big one
     auto column = [&](int x0, int x1, uint64_t e, uint64_t w, uint64_t peak) {
         if (!e && !w) return;
         const int hw = static_cast<int>(bars.h * std::sqrt(static_cast<double>(e + w) / peak));
@@ -1502,7 +1739,6 @@ void App::draw_timeline(const Rect& r) {
     auto view_marker = [&](double fa, double fb) {
         const int x0 = bars.x + static_cast<int>(std::clamp(fa, 0.0, 1.0) * bars.w);
         const int x1 = std::max(x0 + ui_.sc(2), bars.x + static_cast<int>(std::clamp(fb, 0.0, 1.0) * bars.w));
-        // Only over the bars, not over the labels below them.
         const int h = bars.bottom() - area.y;
         c.fill_rect({x0, area.y, x1 - x0, h}, with_alpha(t.accent, 40));
         c.fill_rect({x0, area.y, std::max(1, ui_.sc(1.5f)), h}, t.accent);
@@ -1519,7 +1755,7 @@ void App::draw_timeline(const Rect& r) {
     const bool by_time = res.time_first != inspect::kNoTime && res.time_last > res.time_first && !res.time_counts.empty() &&
                          (res.time_last - res.time_first) / unit >= 10;
     if (by_time) {
-        // ---- time axis
+        // time axis
         const double span = static_cast<double>(res.time_last - res.time_first) + 1;
         const int64_t buckets = (res.time_last - res.time_first) / unit + 1;
         const int cols = static_cast<int>(std::clamp<int64_t>(std::min<int64_t>(bars.w / std::max(1, ui_.sc(3)), buckets), 10, 240));
@@ -1537,7 +1773,7 @@ void App::draw_timeline(const Rect& r) {
                    cw[static_cast<size_t>(k)], peak);
         }
         labels(inspect::format_time(res.time_first), inspect::format_time(res.time_last));
-        // Time of a row: its own, or that of the next row that has one.
+        // own time or the next row that has one
         auto row_time = [&](size_t i) -> int64_t {
             for (size_t k = i; k < m->size() && k < i + 64; ++k) {
                 if ((*m)[k].time != inspect::kNoTime) return (*m)[k].time;
@@ -1559,7 +1795,6 @@ void App::draw_timeline(const Rect& r) {
         auto time_x = [&](int64_t tm) {
             return bars.x + static_cast<int>(std::clamp((tm - res.time_first) / span, 0.0, 1.0) * bars.w);
         };
-        // The time range the lines are limited to.
         if (range_since_ != inspect::kNoTime || range_until_ != inspect::kNoTime) {
             const int x0 = range_since_ != inspect::kNoTime ? time_x(range_since_) : bars.x;
             const int x1 = range_until_ != inspect::kNoTime ? time_x(range_until_) : bars.right();
@@ -1568,7 +1803,7 @@ void App::draw_timeline(const Rect& r) {
             c.fill_rect({x0, area.y, 1, bars.bottom() - area.y}, t.accent);
             c.fill_rect({x1, area.y, 1, bars.bottom() - area.y}, t.accent);
         }
-        // Click: jump there. Drag: show only the lines of that time range.
+        // click = jump, drag = filter to that range
         if (ui_.hovering(area) && ui_.in.pressed && !ui_.block) {
             timeline_drag_ = true;
             timeline_drag_x_ = ui_.in.mx;
@@ -1614,7 +1849,7 @@ void App::draw_timeline(const Rect& r) {
         return;
     }
 
-    // ---- position in the file
+    // position in file
     labels("start of file", "end of file");
     uint64_t peak = 1;
     const inspect::PositionHistogram h = inspect::position_histogram(res, f->total_bytes);
@@ -1641,9 +1876,7 @@ void App::draw_timeline(const Rect& r) {
     }
 }
 
-// ===========================================================================
-// Line list
-// ===========================================================================
+// line list
 
 void App::draw_list(const Rect& r) {
     Canvas& c = *c_;
@@ -1675,7 +1908,6 @@ void App::draw_list(const Rect& r) {
         return;
     }
 
-    // header
     const int gutter = mono.char_width() * std::max<int>(6, static_cast<int>(std::to_string(f->stats.lines).size())) + ui_.sc(16);
     const int pill_w = ui_.sc(58);
     const Rect head{panel.x, panel.y, panel.w, ui_.sc(30)};
@@ -1683,8 +1915,7 @@ void App::draw_list(const Rect& r) {
     const Font& small = ui_.bold();
     c.text_in(small, {head.x, head.y, gutter - ui_.sc(8), head.h}, "LINE", t.faint, 2);
     c.text_in(small, {head.x + gutter + ui_.sc(8), head.y, pill_w, head.h}, "LEVEL", t.faint);
-    // What the shown results are (not what is being typed): the number,
-    // the search terms as chips (a click removes one), the level filter.
+    // what the results ARE, not what's being typed
     const inspect::Options& shown = cur_->options;
     const Rect what_r{head.x + gutter + pill_w + ui_.sc(20), head.y, head.w - gutter - pill_w - ui_.sc(40), head.h};
     if (!search_error_.empty()) {
@@ -1730,7 +1961,7 @@ void App::draw_list(const Rect& r) {
         if (shown.min_level == Level::Warning) level = "warnings and errors";
         if (shown.min_level == Level::Error) level = "errors only";
         if (!level.empty()) x = c.text_in(small, {x + ui_.sc(10), head.y, std::max(0, what_r.right() - x), head.h}, level, t.faint);
-        if (range_since_ != inspect::kNoTime || range_until_ != inspect::kNoTime) { // from the timeline; a click clears it
+        if (range_since_ != inspect::kNoTime || range_until_ != inspect::kNoTime) {
             const std::string label = inspect::format_time(range_since_) + " \xE2\x80\x93 " + inspect::format_time(range_until_) + "  \xC3\x97";
             const int w = std::min(ui_.sans().width(label) + ui_.sc(16), std::max(0, what_r.right() - x - ui_.sc(10)));
             const Rect chip{x + ui_.sc(10), head.y + ui_.sc(5), w, head.h - ui_.sc(10)};
@@ -1776,8 +2007,7 @@ void App::draw_list(const Rect& r) {
         want_scroll_to_selection_ = false;
     }
     scroll_ = std::clamp(scroll_, 0.0, std::max(0.0, static_cast<double>(n - visible_rows_)));
-    // Marks beside the scroll bar: where the errors (red), warnings (yellow,
-    // only with all lines shown) and bookmarks (blue) are in the list.
+    // scrollbar marks: errors red, warnings yellow (only with all lines), bookmarks blue
     if (n > visible_rows_ && track.h > 0) {
         const auto& bms = bookmarks();
         if (marks_of_ != m || marks_rows_ != static_cast<size_t>(n) || marks_h_ != track.h || marks_bookmarks_ != bms.size()) {
@@ -1812,6 +2042,7 @@ void App::draw_list(const Rect& r) {
 
     c.push_clip(body);
     const int64_t first = static_cast<int64_t>(scroll_);
+    prefetch_rows(first - 100, first + visible_rows_ + 200);
     const auto& marks = bookmarks();
     for (int64_t row = first; row < std::min(n, first + visible_rows_ + 1); ++row) {
         const inspect::Match& mt = (*m)[static_cast<size_t>(row)];
@@ -1828,27 +2059,22 @@ void App::draw_list(const Rect& r) {
             ui_.focus = 0;
             dirty_ = true;
         }
-        // line number, bookmark mark
         if (marks.count(mt.line)) {
             const int bs = ui_.sc(12);
             icons::bookmark(c, {rr.x + ui_.sc(6), y + (rh - bs) / 2, bs, bs}, t.accent);
         }
         c.text_in(mono, {rr.x, y, gutter - ui_.sc(8), rh}, std::to_string(mt.line), sel ? t.dim : t.faint, 2);
-        // level pill
         if (mt.level != Level::None) {
             const Color col = level_color(mt.level);
             const Rect pill{rr.x + gutter + ui_.sc(8), y + (rh - ui_.sc(17)) / 2, pill_w - ui_.sc(4), ui_.sc(17)};
             c.fill_round_rect(pill, ui_.sc(4), with_alpha(col, 45));
             c.text_in(ui_.sans(), pill, inspect::level_name(mt.level), col, 1);
         }
-        // text with search hits highlighted
         const std::string& text = line_text(mt.offset);
         const int tx = rr.x + gutter + pill_w + ui_.sc(20);
         const int baseline = y + (rh - (mono.ascent() + mono.descent())) / 2 + mono.ascent();
         const int text_right = rr.right() - ui_.sc(8);
         if (hl_) {
-            // Same hits as the search found (text, regex); highlights stop
-            // where the text is cut off ("...").
             const bool cut = tx + mono.width(text) > text_right;
             const int hl_right = cut ? text_right - mono.width("\xE2\x80\xA6") : text_right;
             int k = 0;
@@ -1868,24 +2094,21 @@ void App::draw_list(const Rect& r) {
     c.pop_clip();
 }
 
-// ===========================================================================
-// Detail pane: the selected line in full, with context
-// ===========================================================================
+// detail pane
 
 void App::draw_detail(const Rect& r) {
     Canvas& c = *c_;
     const Theme& t = ui_.t;
     const auto* m = matches();
-    if (!m || selected_ < 0 || selected_ >= static_cast<int64_t>(m->size())) return;
+    const FileStats* f = current_file();
+    if (!f || !m || selected_ < 0 || selected_ >= static_cast<int64_t>(m->size())) return;
     const inspect::Match& mt = (*m)[static_cast<size_t>(selected_)];
 
     if (detail_row_ != selected_) {
         detail_row_ = selected_;
         detail_line_ = mt.line;
         detail_lines_.clear();
-        ensure_reader();
-        // The entry the line belongs to: its first line and the continuation
-        // lines (stack trace) below it, as far as they are in the list.
+        // entry = first line + its stacktrace lines, as far as they're in the list
         size_t head = static_cast<size_t>(selected_), last = head;
         while (head > 0 && ((*m)[head].flags & inspect::kMatchContinuation) && (*m)[head - 1].line + 1 == (*m)[head].line &&
                head + 1000 > static_cast<size_t>(selected_))
@@ -1895,28 +2118,30 @@ void App::draw_detail(const Rect& r) {
             ++last;
         detail_entry_first_ = (*m)[head].line;
         detail_entry_last_ = (*m)[last].line;
-        // two lines before the entry, the entry, three after
-        std::vector<std::pair<uint64_t, uint64_t>> offs; // line, offset
-        uint64_t o = (*m)[head].offset;
-        for (int k = 1; k <= 2; ++k) {
-            o = reader_->prev_line_start(o);
-            if (o == inspect::LineReader::kNone) break;
-            offs.insert(offs.begin(), {(*m)[head].line - k, o});
+        // 2 before, the entry, 3 after
+        std::vector<uint64_t> prev, next, unused, offs, lines;
+        lines_around(*f, (*m)[head].offset, 2, 0, prev, unused);
+        for (size_t k = prev.size(); k-- > 0;) {
+            offs.push_back(prev[k]);
+            lines.push_back((*m)[head].line - (k + 1));
         }
-        for (size_t i = head; i <= last; ++i) offs.push_back({(*m)[i].line, (*m)[i].offset});
-        o = (*m)[last].offset;
-        for (int k = 1; k <= 3; ++k) {
-            o = reader_->next_line_start(o);
-            if (o == inspect::LineReader::kNone) break;
-            offs.push_back({(*m)[last].line + k, o});
+        for (size_t i = head; i <= last; ++i) {
+            offs.push_back((*m)[i].offset);
+            lines.push_back((*m)[i].line);
         }
-        for (const auto& [ln, off] : offs) detail_lines_.push_back({ln, reader_->text_at(off, 64 * 1024)});
+        lines_around(*f, (*m)[last].offset, 0, 3, unused, next);
+        for (size_t k = 0; k < next.size(); ++k) {
+            offs.push_back(next[k]);
+            lines.push_back((*m)[last].line + k + 1);
+        }
+        std::vector<std::string> texts = texts_of(*f, offs, 64 * 1024);
+        for (size_t i = 0; i < offs.size() && i < texts.size(); ++i) detail_lines_.push_back({lines[i], std::move(texts[i])});
         detail_fields_.clear();
         detail_scroll_ = 0;
         for (size_t i = 0; i < detail_lines_.size(); ++i) {
             if (detail_lines_[i].first != mt.line) continue;
             detail_fields_ = inspect::line_fields(detail_lines_[i].second);
-            if (i > 2) detail_scroll_ = static_cast<double>(i - 2); // the selected line near the top
+            if (i > 2) detail_scroll_ = static_cast<double>(i - 2);
         }
     }
 
@@ -1933,7 +2158,6 @@ void App::draw_detail(const Rect& r) {
         x = pill.right() + ui_.sc(12);
     }
     char pos[96];
-    const FileStats* f = current_file();
     std::snprintf(pos, sizeof(pos), "row %s of %s  \xC2\xB7  byte %s", fmt_num(static_cast<uint64_t>(selected_ + 1)).c_str(),
                   fmt_num(m->size()).c_str(), fmt_num(mt.offset).c_str());
     c.text_in(ui_.sans(), {x, head.y, head.w - x, head.h}, pos, t.faint);
@@ -1960,8 +2184,6 @@ void App::draw_detail(const Rect& r) {
     }
     (void)f;
 
-    // The entry (bright) between context lines (dim); the selected line
-    // wrapped in full. Fields of the line, if it has some, on the right.
     const Font& mono = ui_.mono();
     const int lh = mono.line_height() + ui_.sc(2);
     Rect body{panel.x + ui_.sc(14), head.bottom(), panel.w - ui_.sc(28), panel.bottom() - head.bottom() - ui_.sc(8)};
@@ -1999,7 +2221,6 @@ void App::draw_detail(const Rect& r) {
             y += lh;
             continue;
         }
-        // wrap by characters
         size_t i = 0;
         int lines = 0;
         do {
@@ -2022,9 +2243,7 @@ void App::draw_detail(const Rect& r) {
     c.pop_clip();
 }
 
-// ===========================================================================
-// Built-in file browser (Linux; anywhere without a native dialog)
-// ===========================================================================
+// file browser (linux, no native dialog there)
 
 void App::show_browser(const std::string& dir) {
     browser_open_ = true;
@@ -2057,7 +2276,7 @@ void App::load_browser_dir(const std::string& dir) {
         std::error_code ec2;
         const bool d = e.is_directory(ec2);
         std::string name = to_utf8(e.path().filename());
-        if (name.empty() || name[0] == '.') continue; // hidden
+        if (name.empty() || name[0] == '.') continue;
         uint64_t size = 0;
         if (!d) {
             size = e.file_size(ec2);
@@ -2090,7 +2309,6 @@ void App::draw_browser() {
         browser_open_ = false;
     }
 
-    // path row
     const int ph = ui_.sc(34);
     const Rect up_btn{r.x + pad, r.y + ui_.sc(54), ui_.sc(40), ph};
     if (ui_.button(make_id("br-up"), up_btn, "", Ui::ButtonKind::Normal, icons::up)) {
@@ -2110,7 +2328,6 @@ void App::draw_browser() {
         }
     }
 
-    // entries
     const Rect list{r.x + pad, path_r.bottom() + ui_.sc(12), w - 2 * pad, h - ui_.sc(54) - ph - ui_.sc(12) - ui_.sc(70)};
     c.fill_round_rect(list, ui_.sc(8), t.panel2);
     const int rh = ui_.sc(30);
@@ -2153,7 +2370,6 @@ void App::draw_browser() {
         return;
     }
 
-    // buttons
     const int bh = ui_.sc(36), by = r.bottom() - pad - bh;
     const int bw = ui_.sc(150);
     const bool file_sel = browser_sel_ >= 0 && browser_sel_ < n && !browser_entries_[static_cast<size_t>(browser_sel_)].dir;
@@ -2177,9 +2393,7 @@ void App::draw_browser() {
     c.text_in(ui_.sans(), {r.x + pad, by, w / 2, bh},
               browser_folder_mode_ ? "Every text file below it is analyzed." : "Double-click a folder to open it.", t.faint);
 }
-// ===========================================================================
-// Open from a server
-// ===========================================================================
+// open from a server
 
 void App::show_remote_dialog(const std::string& url) {
     remote_open_ = true;
@@ -2200,8 +2414,27 @@ void App::open_remote() {
         remote_error_ = "Enter the address of the log file.";
         return;
     }
-    if (url.find("://") == std::string::npos) url = "sftp://" + url; // "server/var/log/x.log"
+    if (url.find("://") == std::string::npos) url = "sftp://" + url; // TODO: default should probably be ssh://
     std::string err;
+    if (io::is_ssh_url(url)) {
+        auto t = std::make_shared<io::SshTarget>();
+        if (!io::parse_ssh_url(url, *t, err)) {
+            remote_error_ = err;
+            return;
+        }
+        if (!remote_user_.text.empty()) t->user = remote_user_.text;
+        if (!remote_pass_.text.empty()) t->password = remote_pass_.text;
+        {
+            std::lock_guard<std::mutex> lock(conns_mu_);
+            conns_.erase(conn_key(*t));
+        }
+        ssh_paths_[t->display] = t;
+        remote_pass_.text.clear();
+        remote_pass_.cursor = 0;
+        remote_open_ = false;
+        open({t->display});
+        return;
+    }
     auto src = io::Source::open(url, err);
     if (!src) {
         remote_error_ = err;
@@ -2214,7 +2447,7 @@ void App::open_remote() {
         ui_.focus = make_id("rm-pass");
         return;
     }
-    sources_.erase(src->display()); // a new copy, with these credentials
+    sources_.erase(src->display());
     sources_[src->display()] = src;
     remote_pass_.text.clear();
     remote_pass_.cursor = 0;
@@ -2230,7 +2463,7 @@ void App::draw_remote() {
     c.fill_round_rect(r, ui_.sc(12), t.panel);
     c.stroke_round_rect(r, ui_.sc(12), 1.0f, t.border);
     const int pad = ui_.sc(20);
-    ui_.block = false; // the dialog's own widgets take input
+    ui_.block = false;
     const int isz = ui_.sc(20);
     icons::server(c, {r.x + pad, r.y + ui_.sc(17), isz, isz}, t.accent);
     c.text_in(ui_.title(), {r.x + pad + isz + ui_.sc(10), r.y + ui_.sc(12), w - 2 * pad, ui_.sc(30)}, "Open from a server",
@@ -2246,7 +2479,7 @@ void App::draw_remote() {
     c.text_in(ui_.sans(), {r.x + pad, y, w - 2 * pad, lh}, "Address of the log file or folder", t.dim);
     y += lh + ui_.sc(4);
     submit |= ui_.text_field(make_id("rm-url"), {r.x + pad, y, w - 2 * pad, fh}, remote_url_,
-                             "sftp://server/var/log/app.log   sftp://server/var/log/*.log   https://...", icons::server);
+                             "ssh://server/var/log/app.log   sftp://server/var/log/*.log   https://...", icons::server);
     y += fh + ui_.sc(14);
     const int half = (w - 2 * pad - ui_.sc(12)) / 2;
     c.text_in(ui_.sans(), {r.x + pad, y, half, lh}, "User (if not in the address)", t.dim);
@@ -2261,9 +2494,9 @@ void App::draw_remote() {
         c.text_in(ui_.sans(), {info.x, info.y, info.w, lh}, remote_error_, t.error);
     } else {
         c.text_in(ui_.sans(), {info.x, info.y, info.w, lh},
-                  "HTTP(S), FTP(S) and SFTP (SFTP access is enough, no shell needed).", t.faint);
+                  "ssh://: analyzed on the server, only results come here (needs an SSH login).", t.faint);
         c.text_in(ui_.sans(), {info.x, info.y + lh, info.w, lh},
-                  "The log is copied to this computer; in live mode only new lines are fetched.", t.faint);
+                  "sftp://, ftp://, https://: the log is copied here (SFTP access is enough).", t.faint);
         c.text_in(ui_.sans(), {info.x, info.y + 2 * lh, info.w, lh},
                   "The password is used for this connection only and is not saved.", t.faint);
     }

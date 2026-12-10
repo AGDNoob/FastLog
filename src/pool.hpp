@@ -13,18 +13,9 @@
 
 namespace fastlog {
 
-// Fixed-size worker pool: the ONE place in the codebase that ever creates
-// std::thread objects. Created exactly once in main() and passed down by
-// reference to Analyzer::analyze_file/analyze_directory. This replaces
-// the pre-rewrite pattern of spawning a fresh batch of std::threads
-// inside analyze_file for every file >= the split threshold: when
-// analyze_directory's own (also freshly-spawned) worker threads each
-// called analyze_file on a large file, the result was up to
-// num_threads^2 OS threads for one directory scan (measured:
-// 85 peak threads for a 12-file/12-thread run). With a single shared pool, the
-// process creates at most num_threads-1 extra OS threads for its entire
-// lifetime, no matter how directory- and intra-file-level parallelism are
-// combined (see analyzer.cpp for how the two are kept from nesting).
+// the only place that creates std::threads. made once in main(). we used to
+// spawn threads per big file inside a threaded dir scan -> 85 threads on a
+// 12 thread box. never again
 class ThreadPool {
 public:
     explicit ThreadPool(unsigned num_threads) {
@@ -49,35 +40,15 @@ public:
 
     unsigned size() const noexcept { return static_cast<unsigned>(workers_.size() + 1); }
 
-    // Runs fn(i) for every i in [0, count), distributing the work across
-    // all pool threads PLUS the calling thread, and blocks the calling
-    // thread until every invocation has completed. Safe to call with
-    // count == 0 (no-op) or count == 1 (runs fn(0) directly, no queueing).
-    //
-    // The calling thread actively helps drain the task queue instead of
-    // sleeping, so a single-thread pool (`--threads 1`, or a pool built
-    // with hardware_concurrency() == 1) still makes progress through this
-    // same code path, and the thread that called parallel_for is never
-    // idle while its own batch is still running.
-    //
-    // fn is expected to be noexcept in spirit -- callers in this codebase
-    // (see analyzer.cpp) catch their own routine failures (a file that
-    // can't be opened, etc.) internally and record them in the result
-    // rather than throwing, so a bad file doesn't abort the rest of a
-    // batch. If fn DOES throw anyway, the exception is caught here (never
-    // escapes a worker thread -- a worker thread throwing would call
-    // std::terminate and kill the whole process, as the old per-file
-    // std::thread workers did), the
-    // first one seen is remembered, and it is rethrown on the calling
-    // thread only after every task in this batch has finished (so one
-    // failing task doesn't cut its siblings off mid-batch).
+    // runs fn(i) for [0, count) on the pool + the calling thread, blocks until done.
+    // caller helps instead of sleeping, so --threads 1 still works.
+    // exceptions: first one is rethrown on the caller after the whole batch is
+    // done (a throw in a worker would std::terminate everything)
     template <class F>
     void parallel_for(size_t count, F&& fn) {
         if (count == 0) return;
-        // Error slot is per batch, not per pool: parallel_for can nest (a
-        // worker running a task may itself call parallel_for, see
-        // analyze_directory), and a pool-wide slot let one batch rethrow --
-        // or swallow -- an exception that belonged to another batch.
+        // per batch, not per pool. parallel_for nests and a pool-wide slot rethrew
+        // other batches' exceptions. fun bug
         auto error = std::make_shared<BatchError>();
         if (count == 1) {
             run_guarded(fn, 0, *error);
@@ -120,8 +91,6 @@ private:
     std::vector<std::thread> workers_;
     bool stop_ = false;
 
-    // First exception observed by any task of ONE parallel_for batch,
-    // surfaced to that call's caller once every task has finished.
     struct BatchError {
         std::mutex mutex;
         std::exception_ptr first;
@@ -154,7 +123,7 @@ private:
             task = std::move(queue_.front());
             queue_.pop_front();
         }
-        task(); // already wrapped in run_guarded by the lambda built in parallel_for
+        task(); // already in run_guarded
         return true;
     }
 
@@ -168,7 +137,7 @@ private:
                 task = std::move(queue_.front());
                 queue_.pop_front();
             }
-            task(); // wrapped by run_guarded already; never throws past here
+            task();
         }
     }
 };

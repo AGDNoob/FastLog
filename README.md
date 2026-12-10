@@ -116,6 +116,7 @@ fastlog --glob "*.log" --glob "!debug*" logs/      only some files of a folder
 fastlog -f -E app.log                       follow: print new errors as they are written
 journalctl -u nginx | fastlog -E            piped input
 fastlog -f -W sftp://alice@web1/var/log/app.log    a log on another machine, live
+fastlog -E ssh://alice@web1/var/log/app.log        analyzed on that machine itself
 fastlog --json -E server.log                for scripts
 fastlog --save-baseline known.txt yesterday.log    remember today's kinds of problems
 fastlog --baseline known.txt today.log      ... and mark the ones that are new
@@ -420,6 +421,8 @@ fastlog -s sftp://web1/var/log/nginx/                every file in a folder
 fastlog -c -e timeout "sftp://web1/var/log/app-*.log"     files matching a pattern
 some-command | fastlog-gui -                        the window, in live mode
 fastlog-gui sftp://alice@web1/var/log/app.log
+fastlog -c -e timeout ssh://alice@web1/var/log/      searched on the server, only results come back
+fastlog-gui ssh://alice@web1/var/log/app.log          the window, analysis on the server
 ```
 
 **Piped input.** Without a path, `fastlog` reads standard input when something is
@@ -466,6 +469,22 @@ Logins:
 The transfer is done by programs that come with the system: `curl` for HTTP and FTP
 (part of Windows 10 and 11; on Linux the `curl` package) and the OpenSSH `sftp` client
 for SFTP (part of Windows 10 and 11 as "OpenSSH Client"; on Linux `openssh-client`).
+
+**Analyzing on the server (`ssh://`).** For large logs, FastLog can do the work on the
+server: it connects with the OpenSSH client, puts its own Linux program there once
+(`~/.cache/fastlog/fastlog-<sha256>`, about 3 MB) and runs the same command there. Only
+the results come back: the matching lines, the summary, or for the window the analysis
+and the lines that are shown. Before the program is copied, the server is checked: Linux
+on x86-64, `sha256sum` present, enough free space. The copy is checked by its SHA-256
+every time and replaced when FastLog is updated. On the server it runs with the user's
+own rights, only reads, at low priority (`nice`, `ionice`) on half of the cores, and ends
+when the connection closes. `fastlog --remove-agent ssh://alice@web1` removes it again.
+This needs a shell login (SFTP-only accounts: use `sftp://`). On Windows, `fastlog-linux`
+must be next to `fastlog.exe` (the Linux program that is copied to servers).
+
+**Free space.** Copies (remote logs, piped input, decompressed `.gz` files) never fill
+the disk: at least 1 GB always stays free. The size is checked before the copy and the
+free space while it runs; a copy that would go below that is stopped with a message.
 
 In the window: "From a server..." on the start page, the server button at the top or
 Ctrl+L opens a dialog for the address, user and password. An address without `://`
@@ -773,10 +792,16 @@ src/
 ├── cli/
 │   ├── report.cpp      output: lines with context, -o, --merge, summary, JSON, colors
 │   ├── follow.cpp      --follow: polling, rotation, tail
+│   ├── remote.cpp      ssh:// on the command line, --remove-agent
+│   ├── serve.cpp       FastLog on a server, answering the window (--agent --serve)
 │   └── glob.hpp        --glob patterns
 ├── io/
 │   ├── gzip.cpp        inflate (RFC 1951/1952), multi-member files, CRC check
 │   ├── source.cpp      standard input and logs on other machines (curl, sftp)
+│   ├── ssh.cpp         ssh://: checks the server, copies FastLog there (SHA-256)
+│   ├── wire.cpp        the protocol between the window and FastLog on a server
+│   ├── remote_logs.cpp the window's connection to a server
+│   ├── sha256.cpp      SHA-256
 │   └── temp_files.cpp  temporary files for decompressed logs
 ├── inspect/
 │   ├── levels.hpp      level words, error and warning keywords
@@ -839,7 +864,15 @@ covers:
   servers: the counts must equal those of the local file, and with `-f` and in the
   window's live mode a log that grows, is rotated and is replaced by a longer one must
   come out line for line, each line once; plus wrong passwords, missing files and
-  Ctrl+C (no temporary files may be left).
+  Ctrl+C (no temporary files may be left);
+- `ssh://` against a local SSH test server: counts equal the local ones, the window's
+  live mode over SSH, wrong passwords, removing the program;
+- the protocol with the server: everything written is read back the same, 12,000
+  damaged frames are refused, and the real `fastlog --agent --serve` answers like a
+  local analysis and refuses bad requests;
+- random and damaged input (fuzzing) for every parser of outside input: regex, search
+  text, timestamps, fields, `ssh://` addresses, folder listings of servers, patterns
+  (long runs: 200,000 inputs per parser under the sanitizers).
 
 ## What's planned
 
@@ -847,10 +880,7 @@ Ideas for the next versions, not promises and in no fixed order:
 
 - **Regex prefilter:** pick the rarest literal of a pattern (for `(POST|PUT|DELETE) /api`
   the three words instead of ` /api`).
-- **Searching on the other machine.** Logs on other machines are copied today (only
-  new lines in live mode). For very large remote logs: run FastLog on the remote
-  machine over SSH and transfer only the matching lines, later possibly a small
-  read-only agent (`fastlog serve`) for the window.
+- **`ssh://` on ARM64 servers** and several servers in one command line call.
 - **A new, signed Windows installer**, so that Windows SmartScreen no longer warns
   about it.
 - More log formats (see below).
@@ -874,6 +904,8 @@ Ideas for the next versions, not promises and in no fixed order:
   rewritten in place with the same last 4 KB is not noticed as replaced.
 - **SFTP passwords in the window on Linux** need OpenSSH 8.4 or newer (for
   `SSH_ASKPASS_REQUIRE`); with older versions use an SSH key.
+- **`ssh://`** needs a Linux x86-64 server with a shell login; one server per command
+  line call; `--baseline` doesn't work with it.
 - **Platforms:** no macOS build. On Linux the window needs X11 or XWayland.
 
 ## Requirements

@@ -1,4 +1,3 @@
-// Windows process setup, command line, paths and the update check.
 
 #include "../platform.hpp"
 
@@ -20,8 +19,7 @@ std::string wide_to_utf8(const wchar_t* w, size_t n) {
 }
 
 void init_console() {
-    // File names are printed as UTF-8; make the console interpret them so
-    // instead of using the OEM code page.
+    // utf-8 console instead of the OEM codepage
     SetConsoleOutputCP(CP_UTF8);
 }
 
@@ -30,12 +28,11 @@ bool stdout_supports_color() {
     DWORD mode = 0;
     if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false; // redirected
     if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return true;
-    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0; // fails before Windows 10
+    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0; // fails before win10
 }
 
 std::vector<std::string> utf8_args(int argc, char* argv[]) {
-    // argv is in the ANSI code page, which can't represent e.g. CJK folder
-    // names on a Western system -- such paths couldn't even be passed in.
+    // argv is ANSI, CJK folder names on a western system just die
     std::vector<std::string> args;
     int wargc = 0;
     if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
@@ -48,19 +45,18 @@ std::vector<std::string> utf8_args(int argc, char* argv[]) {
 }
 
 std::filesystem::path native_path(const std::filesystem::path& p) {
-    if (p.native().rfind(L"\\\\?\\", 0) == 0) return p; // already long-path form
+    if (p.native().rfind(L"\\\\?\\", 0) == 0) return p;
     std::error_code ec;
     const std::filesystem::path abs = std::filesystem::absolute(p, ec);
     if (ec) return p;
-    // "\\?\" turns off all path normalization, so ".." and "/" must be
-    // resolved first.
+    // \\?\ turns off normalization so resolve .. and / first
     const std::wstring w = abs.lexically_normal().make_preferred().native();
     if (w.rfind(L"\\\\", 0) == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
     return std::filesystem::path(L"\\\\?\\" + w);
 }
 
 bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error) {
-    // PRECONFIG honors the user's proxy settings (DIRECT ignored them).
+    // PRECONFIG = use the proxy settings
     HINTERNET inet = InternetOpenA("FastLog", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!inet) {
         error = "WinINet is not available";
@@ -104,7 +100,7 @@ bool fetch_latest_version(const char* github_repo, std::string& version, std::st
         error = "GitHub answered HTTP " + std::to_string(status);
         return false;
     }
-    // Minimal "tag_name" extraction -- no JSON library needed.
+    // poor man's json parsing, good enough for tag_name
     size_t pos = response.find("\"tag_name\"");
     if (pos != std::string::npos) pos = response.find(':', pos);
     if (pos != std::string::npos) pos = response.find('"', pos);

@@ -1,14 +1,6 @@
-// Linux directory listing with openat()/fdopendir()/readdir().
-//
-// Compared to std::filesystem::recursive_directory_iterator this
-//   - uses d_type from readdir, so directories and regular files need no
-//     stat at all; only text files get one fstatat() for their size,
-//   - works relative to the parent directory's fd, so arbitrarily deep
-//     trees never hit PATH_MAX,
-//   - treats an unreadable subdirectory as "skip it" rather than an
-//     exception that (previously) ended the whole scan.
-// Directory symlinks are never followed (they can loop); symlinks to
-// regular files are included, as before.
+// openat/fdopendir/readdir instead of std::filesystem: d_type means no stat for
+// dirs, no PATH_MAX problems, and an unreadable subdir just gets skipped
+// instead of killing the whole scan. dir symlinks are never followed (loops)
 
 #include "../platform.hpp"
 #include "../../analyzer.hpp"
@@ -49,7 +41,6 @@ void scan(int dir_fd, const std::string& dir_path, const std::string& rel, bool 
             continue;
         }
         if (type == DT_LNK) {
-            // Follow to see what it is; only regular files are taken.
             if (fstatat(dir_fd, name, &st, 0) != 0 || !S_ISREG(st.st_mode)) continue;
             have_stat = true;
         } else if (type != DT_REG) {
@@ -60,7 +51,7 @@ void scan(int dir_fd, const std::string& dir_path, const std::string& rel, bool 
         out.push_back({std::filesystem::path(dir_path + '/' + name), static_cast<uint64_t>(st.st_size),
                        prefix + rel + name});
     }
-    closedir(d); // also closes dir_fd
+    closedir(d); // closes dir_fd too
 }
 
 } // namespace

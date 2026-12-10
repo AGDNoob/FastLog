@@ -28,7 +28,7 @@ struct AtlasRec {
 
 #include "font_data.inc"
 
-inline uint32_t blend_px(uint32_t dst, Color c, uint32_t a) { // a: 0..255
+inline uint32_t blend_px(uint32_t dst, Color c, uint32_t a) {
     const uint32_t ia = 255 - a;
     const uint32_t r = (((c >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * ia + 127) / 255;
     const uint32_t g = (((c >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * ia + 127) / 255;
@@ -61,10 +61,6 @@ Rect Rect::intersect(const Rect& o) const {
     const int x1 = std::min(right(), o.right()), y1 = std::min(bottom(), o.bottom());
     return {x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
-
-// ===========================================================================
-// Fonts
-// ===========================================================================
 
 uint32_t next_codepoint(std::string_view s, size_t& i) {
     const auto c = static_cast<unsigned char>(s[i]);
@@ -100,7 +96,6 @@ uint32_t next_codepoint(std::string_view s, size_t& i) {
 const Font& Font::get(FontRole role, int scale_percent) {
     static std::mutex mu;
     static std::map<std::pair<int, int>, std::unique_ptr<Font>> cache;
-    // nearest available scale
     const int scales[] = {100, 125, 150, 200};
     int best = 100;
     for (int s : scales) {
@@ -121,9 +116,8 @@ const Font& Font::get(FontRole role, int scale_percent) {
     f->descent_ = rec->descent;
     f->line_height_ = rec->line_height;
 
-    // Run-length decode (0x00/0xFF followed by a repeat count), then
-    // expand 4-bit alpha to 8 bits with a slight contrast curve (thin
-    // light-on-dark text otherwise looks washed out).
+    // RLE (0x00/0xFF + count), then 4 -> 8 bit alpha with a bit of contrast,
+    // thin light-on-dark text looks washed out otherwise
     std::vector<uint8_t> nib;
     nib.reserve(rec->data_size);
     for (size_t i = 0; nib.size() < rec->data_size;) {
@@ -190,10 +184,6 @@ int Font::width(std::string_view s) const {
     return w;
 }
 
-// ===========================================================================
-// Canvas
-// ===========================================================================
-
 void Canvas::resize(int w, int h) {
     w_ = std::max(1, w);
     h_ = std::max(1, h);
@@ -255,7 +245,7 @@ void Canvas::fill_round_rect(const Rect& r, float radius, Color c) {
         fill_rect(r, c);
         return;
     }
-    // Solid middle band, solid center of the corner rows, SDF only in corners.
+    // SDF only in the corners, the rest is solid
     fill_rect({r.x, r.y + ri, r.w, r.h - 2 * ri}, c);
     fill_rect({r.x + ri, r.y, r.w - 2 * ri, ri}, c);
     fill_rect({r.x + ri, r.bottom() - ri, r.w - 2 * ri, ri}, c);
@@ -290,7 +280,6 @@ void Canvas::stroke_round_rect(const Rect& r, float radius, float width, Color c
         const float d = sd_round_rect(px, py, cx, cy, hw, hh, radius);
         return clamp01(0.5f - d) - clamp01(0.5f - (d + width));
     };
-    // Only the border band needs evaluating.
     fill_shape(r.x, r.y, r.right(), r.y + band, c, cov);
     fill_shape(r.x, r.bottom() - band, r.right(), r.bottom(), c, cov);
     fill_shape(r.x, r.y + band, r.x + band, r.bottom() - band, c, cov);
@@ -327,7 +316,6 @@ void Canvas::line(float x0, float y0, float x1, float y1, float width, Color c) 
 }
 
 void Canvas::fill_triangle(float x0, float y0, float x1, float y1, float x2, float y2, Color c) {
-    // Signed distances to the three edges (counter-clockwise or clockwise).
     const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     const float s = area < 0 ? -1.0f : 1.0f;
     auto edge = [&](float ax, float ay, float bx, float by, float px, float py) {
@@ -350,9 +338,7 @@ int Canvas::text(const Font& f, int x, int baseline, std::string_view s, Color c
     const Font::Glyph& dots = f.glyph(0x2026);
     const uint32_t ca = c >> 24;
     const int tab = f.char_width() * 4;
-    // Fast reject: entire line outside the clip vertically
     if (baseline - f.ascent() >= clip_.bottom() || baseline + f.descent() <= clip_.y) return x;
-    // Does the rest of the text, from byte i at pen position x, fit?
     auto rest_fits = [&](size_t i, int px) {
         for (size_t k = i; k < s.size();) {
             const uint32_t cp = next_codepoint(s, k);
@@ -370,7 +356,7 @@ int Canvas::text(const Font& f, int x, int baseline, std::string_view s, Color c
         }
         const Font::Glyph* g = &f.glyph(cp < 0x20 ? uint32_t('?') : cp);
         if (x + g->adv + dots.adv > limit && !rest_fits(at, x)) {
-            // Too long: end with an ellipsis instead.
+            // too long -> ellipsis
             if (x + dots.adv > limit) break;
             g = &dots;
             i = s.size();
@@ -407,9 +393,7 @@ int Canvas::text_in(const Font& f, const Rect& r, std::string_view s, Color c, i
     return text(f, x, baseline, s, c, r.right() - x);
 }
 
-// ===========================================================================
-// PNG / ICO encoding (deflate with fixed Huffman codes + simple LZ77)
-// ===========================================================================
+// PNG / ICO (fixed huffman + dumb LZ77, good enough for icons)
 
 namespace {
 
@@ -442,7 +426,7 @@ struct BitWriter {
             bits -= 8;
         }
     }
-    void put_rev(uint32_t code, int n) { // Huffman codes go MSB first
+    void put_rev(uint32_t code, int n) { // huffman codes are MSB first
         uint32_t r = 0;
         for (int i = 0; i < n; ++i) r |= ((code >> i) & 1) << (n - 1 - i);
         put(r, n);
@@ -470,7 +454,7 @@ void deflate_fixed(const std::vector<uint8_t>& in, std::vector<uint8_t>& out) {
     static const int dist_extra[] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
     BitWriter bw{out};
     bw.put(1, 1); // final block
-    bw.put(1, 2); // fixed Huffman
+    bw.put(1, 2); // fixed huffman
     constexpr int kHashBits = 15;
     std::vector<int> head(1 << kHashBits, -1);
     auto hash = [&](size_t i) {
@@ -535,7 +519,7 @@ std::vector<uint8_t> encode_png(const uint32_t* px, int w, int h, bool with_alph
     std::vector<uint8_t> raw;
     raw.reserve(static_cast<size_t>(h) * (w * bpp + 1));
     for (int y = 0; y < h; ++y) {
-        raw.push_back(0); // filter: none
+        raw.push_back(0);
         for (int x = 0; x < w; ++x) {
             const uint32_t p = px[static_cast<size_t>(y) * w + x];
             raw.push_back(static_cast<uint8_t>(p >> 16));
@@ -569,8 +553,7 @@ std::vector<uint8_t> encode_png(const uint32_t* px, int w, int h, bool with_alph
 }
 
 std::vector<uint8_t> encode_ico(const std::vector<std::pair<int, std::vector<uint32_t>>>& images) {
-    // 256 px as PNG (Vista+), smaller sizes as classic 32-bit DIBs, which
-    // every icon reader understands.
+    // 256px as PNG, smaller ones as old 32-bit DIBs, everything reads those
     std::vector<std::vector<uint8_t>> pngs;
     for (const auto& [size, px] : images) {
         if (size >= 256) {
@@ -581,17 +564,17 @@ std::vector<uint8_t> encode_ico(const std::vector<std::pair<int, std::vector<uin
         auto le32 = [&](uint32_t v) {
             for (int k = 0; k < 4; ++k) d.push_back(static_cast<uint8_t>(v >> (8 * k)));
         };
-        le32(40);                                  // BITMAPINFOHEADER
+        le32(40);
         le32(static_cast<uint32_t>(size));
-        le32(static_cast<uint32_t>(size * 2));     // XOR + AND mask
-        d.push_back(1), d.push_back(0);            // planes
-        d.push_back(32), d.push_back(0);           // bpp
-        for (int k = 0; k < 6; ++k) le32(0);       // BI_RGB, sizes, colors
-        for (int y = size - 1; y >= 0; --y) {      // bottom-up BGRA
+        le32(static_cast<uint32_t>(size * 2));
+        d.push_back(1), d.push_back(0);
+        d.push_back(32), d.push_back(0);
+        for (int k = 0; k < 6; ++k) le32(0);
+        for (int y = size - 1; y >= 0; --y) { // bottom-up BGRA
             for (int x = 0; x < size; ++x) le32(px[static_cast<size_t>(y) * size + x]);
         }
         const int mask_row = ((size + 31) / 32) * 4;
-        d.insert(d.end(), static_cast<size_t>(mask_row) * size, 0); // alpha decides
+        d.insert(d.end(), static_cast<size_t>(mask_row) * size, 0);
         pngs.push_back(std::move(d));
     }
     std::vector<uint8_t> ico = {0, 0, 1, 0, static_cast<uint8_t>(images.size()), 0};

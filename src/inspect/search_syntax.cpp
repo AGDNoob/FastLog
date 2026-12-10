@@ -9,7 +9,7 @@ namespace {
 struct Token {
     std::string text;
     bool quoted = false;
-    bool negated = false; // -word, -"phrase"
+    bool negated = false;
     bool pipe = false;
 };
 
@@ -35,7 +35,7 @@ std::vector<Token> tokenize(std::string_view s) {
             t.negated = true;
             ++i;
         }
-        if (i < n && s[i] == '"') { // a phrase, up to the next quote (or the end)
+        if (i < n && s[i] == '"') { // phrase, up to the next quote
             const size_t b = i + 1;
             size_t e = s.find('"', b);
             if (e == std::string_view::npos) e = n;
@@ -57,7 +57,6 @@ inline bool ident_start(char c) {
 }
 inline bool ident_char(char c) { return ident_start(c) || (c >= '0' && c <= '9') || c == '.' || c == '-'; }
 
-// "status>=500", "user=alice", "msg~timeout": a key, an operator, a value.
 bool looks_like_field(const std::string& s) {
     if (s.empty() || !ident_start(s[0])) return false;
     size_t i = 1;
@@ -65,7 +64,6 @@ bool looks_like_field(const std::string& s) {
     if (i >= s.size()) return false;
     const char c = s[i];
     if (c != '=' && c != '!' && c != '<' && c != '>' && c != '~') return false;
-    // a value must follow the operator
     size_t j = i + 1;
     if (j < s.size() && (s[j] == '=' || s[j] == '~')) ++j;
     return j < s.size();
@@ -75,7 +73,6 @@ bool looks_like_field(const std::string& s) {
 
 ParsedSearch parse_search(std::string_view text, Options& o) {
     ParsedSearch r;
-    // Words joined by "|" form one item with several alternatives.
     std::vector<std::vector<Token>> items;
     bool alt = false;
     for (Token& t : tokenize(text)) {
@@ -138,7 +135,7 @@ std::string join_search(const std::vector<SearchTerm>& terms) {
     for (const SearchTerm& t : terms) {
         if (!s.empty()) s += t.kind == SearchTerm::Kind::Any && t.group == last_group ? " | " : " ";
         std::string label = term_label(t);
-        // a single word that would read as a field or exclusion: quoted
+        // would read as a field/exclusion -> quote it
         if (t.kind == SearchTerm::Kind::All && (looks_like_field(t.text) || (!t.text.empty() && t.text[0] == '-'))) {
             label = "\"" + t.text + "\"";
         }

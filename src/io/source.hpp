@@ -1,17 +1,9 @@
 #pragma once
 
-// Logs that aren't local files: standard input ("-") and files on other
-// machines (http://, https://, ftp://, ftps://, sftp://). Each is copied to
-// a local temporary file, which is then analyzed and followed like any
-// other log. In live mode the copy is kept up to date in the background,
-// and only the new bytes are transferred.
-//
-// The transfers use programs that come with the system: curl for HTTP and
-// FTP (part of Windows 10/11 and of practically every Linux) and the
-// OpenSSH sftp client (Windows 10/11, Linux). Passwords never appear on a
-// command line: curl reads them from its standard input, and ssh asks
-// FastLog itself for them (FastLog is its "askpass" program, see
-// askpass_main()).
+// stdin and remote files (http, ftp, sftp). everything gets copied to a temp
+// file and analyzed like a normal log; live mode only pulls the new bytes.
+// uses curl and the system's sftp so we don't ship our own TLS/SSH stack.
+// passwords never go on a command line (curl reads stdin, ssh asks us via askpass)
 
 #include <atomic>
 #include <condition_variable>
@@ -26,24 +18,20 @@
 
 namespace fastlog::io {
 
-// "-" (standard input) or a URL that FastLog can read.
 bool is_source(const std::string& arg);
+
+std::vector<std::string> listed_files(const std::string& text);
+bool wildcard(const char* pattern, const char* name);
 
 class Source {
 public:
     enum class Kind { Stdin, Curl, Sftp };
     enum class Change { None, Grew, Replaced, Failed };
 
-    // nullptr and `error` if `arg` can't be used (unknown scheme, no file
-    // name, curl or sftp not installed, standard input given twice).
     static std::shared_ptr<Source> open(const std::string& arg, std::string& error);
 
-    // A folder ("sftp://host/var/log/") or a pattern ("sftp://host/var/log/
-    // *.log", * and ? in the file name) on an SFTP or FTP server: list()
-    // gives the files in it (not its subfolders) that match, open_entry()
-    // a Source for one of them, with the same login. fetch(), update(),
-    // size() and live mode of a listing work on all its files (parts()),
-    // the files found the first time.
+    // a folder or a pattern on an sftp/ftp server. only files, no subfolders.
+    // fetch()/update()/live work on all files found the first time
     bool is_listing() const noexcept { return listing_; }
     std::vector<std::shared_ptr<Source>> parts() const;
     std::vector<std::string> list(std::string& error);
@@ -53,48 +41,46 @@ public:
     Source& operator=(const Source&) = delete;
 
     Kind kind() const noexcept { return kind_; }
-    const std::string& display() const noexcept { return display_; } // the URL without a password, or "stdin"
-    const std::string& name() const noexcept { return name_; }       // its file name, or "stdin"
+    const std::string& display() const noexcept { return display_; } // no password in it
+    const std::string& name() const noexcept { return name_; }
     const std::string& user() const noexcept { return user_; }
     const std::string& host() const noexcept { return host_; }
     const std::filesystem::path& local_path() const noexcept { return local_; }
-    // A user name is given but no password: HTTP and FTP need one, SFTP
-    // may also log in with a key.
+    // sftp can still use a key
     bool lacks_password() const noexcept { return kind_ != Kind::Stdin && !user_.empty() && password_.empty(); }
     void set_password(const std::string& password) { password_ = password; }
     void set_user(const std::string& user);
 
-    // Copies everything there is now. Standard input: up to its end, or,
-    // with idle_ms > 0, until nothing more came for idle_ms (it is then
-    // read on in the background, as in live mode). `progress` gets the
-    // number of bytes received, about four times a second.
+    // stdin with idle_ms > 0: stops waiting after idle_ms of silence and keeps
+    // reading in the background
     bool fetch(std::string& error, const std::function<void(uint64_t)>& progress = {}, unsigned idle_ms = 0);
     bool fetched() const noexcept { return fetched_; }
 
-    // Brings the copy up to date: the new bytes only, or everything again
-    // if the file got shorter or was replaced. Not for standard input.
+    // new bytes only, or everything again if it shrank / got replaced
     Change update(std::string& error);
 
-    // Live mode: update() every interval_ms in the background (standard
-    // input: everything is copied as it comes). Errors are kept for
-    // last_error(); it keeps trying.
+    // keeps retrying, errors go to last_error()
     void start_live(unsigned interval_ms);
     void stop_live();
     bool live() const noexcept { return pump_.joinable() || kind_ == Kind::Stdin; }
-    bool ended() const; // standard input has ended
-    uint64_t size() const; // bytes in the copy
+    bool ended() const;
+    uint64_t size() const;
     std::string last_error() const;
 
 private:
     Source() = default;
     struct CurlResult {
-        int rc = -1;   // curl's exit code
-        int code = 0;  // HTTP status or last FTP reply
+        int rc = -1;
+        int code = 0; // HTTP status or last FTP reply
         std::string message;
     };
     struct StdinState;
 
     bool full_copy(std::string& error, const std::function<void(uint64_t)>& progress);
+    // UINT64_MAX if we can't tell
+    uint64_t remote_size();
+    // would leave less than kMinFreeBytes on this machine
+    bool room_for(uint64_t need, std::string& error) const;
     CurlResult run_curl(const std::string& extra_config, const std::function<bool(const char*, size_t)>& sink);
     int run_sftp(const std::string& command, std::string& errors,
                  const std::function<bool(const char*, size_t)>& out = {});
@@ -109,10 +95,10 @@ private:
     mutable std::mutex parts_mu_;
     std::vector<std::shared_ptr<Source>> parts_;
     bool expand(std::string& error);
-    std::string dir_url_; // a listing: the folder's URL, ending in "/" (no password)
+    std::string dir_url_; // ends in "/", no password
     std::filesystem::path local_, program_;
 
-    std::mutex transfer_mu_; // one transfer at a time
+    std::mutex transfer_mu_;
     std::atomic<uint64_t> size_{0};
     std::atomic<bool> fetched_{false};
     std::atomic<bool> cancel_{false};
@@ -127,11 +113,8 @@ private:
     std::shared_ptr<StdinState> stdin_;
 };
 
-// FastLog started by ssh as its askpass program (the environment variable
-// FASTLOG_ASKPASS is set). The program then only answers the prompt in
-// args[0] and exits with the code askpass_main() returns: the password
-// FastLog was given, or, if `terminal` and none was given, one typed on the
-// terminal. Questions other than for a password or passphrase are refused.
+// ssh calls us back as askpass (FASTLOG_ASKPASS set). only passwords and
+// passphrases, never yes/no host key questions
 bool askpass_requested();
 int askpass_main(const std::vector<std::string>& args, bool terminal);
 

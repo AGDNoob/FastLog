@@ -1,8 +1,6 @@
 #pragma once
 
-// File name patterns for --glob: * ? [abc] [a-z] [!a], and ** for any
-// number of folders. A pattern without '/' is matched against the file
-// name, one with '/' against the path relative to the folder given.
+// --glob: * ? [abc] [!a] and ** for folders. no '/' = match the name only
 
 #include <string>
 #include <string_view>
@@ -12,9 +10,9 @@ namespace fastlog::cli {
 inline bool glob_match(std::string_view pat, std::string_view s) {
     constexpr size_t npos = std::string_view::npos;
     size_t p = 0, i = 0;
-    size_t star_p = npos, star_i = 0;   // last '*': any characters except '/'
-    size_t dstar_p = npos, dstar_i = 0; // last '**': anything, '/' included
-    bool dstar_slash = false;           // it was "**/": restart only after a '/'
+    size_t star_p = npos, star_i = 0; // '*' (not '/')
+    size_t dstar_p = npos, dstar_i = 0; // '**' (anything)
+    bool dstar_slash = false; // "**/" restarts only after a '/'
     while (i < s.size()) {
         if (p < pat.size()) {
             const char c = pat[p];
@@ -62,7 +60,7 @@ inline bool glob_match(std::string_view pat, std::string_view s) {
                     ++i;
                     continue;
                 }
-                if (!closed && s[i] == '[') { // no closing ']': a literal '['
+                if (!closed && s[i] == '[') { // no closing ']'
                     ++p;
                     ++i;
                     continue;
@@ -73,8 +71,7 @@ inline bool glob_match(std::string_view pat, std::string_view s) {
                 continue;
             }
         }
-        // Mismatch: let the last '*' take one more character (not a '/'),
-        // else the last '**'.
+        // mismatch: last '*' eats one more char, else the last '**'
         if (star_p != npos && s[star_i] != '/') {
             p = star_p;
             i = ++star_i;
@@ -99,7 +96,6 @@ inline bool glob_match(std::string_view pat, std::string_view s) {
     return p == pat.size();
 }
 
-// `path`: relative path with '/' or '\' separators.
 inline bool glob_matches_path(const std::string& pattern, std::string path) {
     for (char& c : path) {
         if (c == '\\') c = '/';

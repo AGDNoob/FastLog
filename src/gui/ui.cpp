@@ -197,7 +197,7 @@ bool Ui::text_field(Id id, const Rect& r, TextField& f, const std::string& place
     const Font& fnt = sans();
     TextField masked;
     const TextField& shown = f.secret ? masked : f;
-    if (f.secret) { // one dot per character
+    if (f.secret) {
         size_t chars = 0, before = 0;
         for (size_t i = 0; i < f.text.size(); ++i) {
             if ((static_cast<unsigned char>(f.text[i]) & 0xC0) == 0x80) continue;
@@ -238,7 +238,7 @@ void Ui::scrollbar(Id id, const Rect& track, double& pos, double total, double v
     const bool over = hovering(track);
     if (over && in.pressed) {
         active = id;
-        if (!thumb.contains(in.mx, in.my)) { // jump so the thumb centers on the click
+        if (!thumb.contains(in.mx, in.my)) {
             pos = std::clamp((in.my - track.y - thumb_h / 2.0) / std::max(1, range) * max_pos, 0.0, max_pos);
         }
         drag_start_pos_ = pos;
@@ -269,10 +269,6 @@ void Ui::end() {
         c->text_in(f, r.inset(sc(8), 0), tooltip_, t.text);
     }
 }
-
-// ===========================================================================
-// Icons
-// ===========================================================================
 
 namespace icons {
 
@@ -318,7 +314,7 @@ void folder(Canvas& c, const Rect& r, Color col) {
 void reload(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
     const float cx = r.x + 8 * s, cy = r.y + 8.5f * s, rad = 5.2f * s;
-    for (int i = 0; i < 28; ++i) { // arc from 40deg to 330deg
+    for (int i = 0; i < 28; ++i) {
         const float a0 = (40 + i * 10.5f) * 3.14159f / 180, a1 = (40 + (i + 1) * 10.5f) * 3.14159f / 180;
         c.line(cx + rad * std::cos(a0), cy - rad * std::sin(a0), cx + rad * std::cos(a1), cy - rad * std::sin(a1),
                1.6f * s, col);
@@ -349,7 +345,6 @@ void up(Canvas& c, const Rect& r, Color col) {
     c.line(r.x + 12.5f * s, r.y + 8 * s, r.x + 8 * s, r.y + 3.5f * s, 1.6f * s, col);
 }
 
-// Arrow down into a tray.
 void save(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
     c.line(r.x + 8 * s, r.y + 2 * s, r.x + 8 * s, r.y + 10 * s, 1.6f * s, col);
@@ -360,7 +355,6 @@ void save(Canvas& c, const Rect& r, Color col) {
     c.line(r.x + 13.5f * s, r.y + 13.5f * s, r.x + 13.5f * s, r.y + 10.5f * s, 1.4f * s, col);
 }
 
-// Ribbon with a notch.
 void bookmark(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
     const float x0 = r.x + 4 * s, x1 = r.x + 12 * s, y0 = r.y + 2 * s, y1 = r.y + 14 * s, ym = r.y + 10.5f * s;
@@ -369,10 +363,9 @@ void bookmark(Canvas& c, const Rect& r, Color col) {
     c.fill_triangle(x0, y0, r.x + 8 * s, ym, x0, y1, col);
 }
 
-// Dot with two waves: "live".
 void server(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
-    for (int k = 0; k < 2; ++k) { // two stacked units, each with a status light
+    for (int k = 0; k < 2; ++k) {
         const float y = r.y + (2 + k * 6.5f) * s;
         c.stroke_round_rect({static_cast<int>(r.x + 2 * s), static_cast<int>(y), static_cast<int>(12 * s),
                              static_cast<int>(5 * s)},

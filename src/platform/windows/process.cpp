@@ -1,5 +1,3 @@
-// Windows: starting other programs (curl, sftp), standard input, the
-// console (password prompts, Ctrl+C).
 
 #include "../platform.hpp"
 
@@ -10,6 +8,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <mutex>
 #include <thread>
 
 namespace fastlog::platform {
@@ -34,8 +33,7 @@ std::string message(DWORD e) {
     return n ? std::string(buf, n) : "error " + std::to_string(e);
 }
 
-// One argument, quoted so that the C runtime of the program splits the
-// command line back into exactly this argument.
+// quoted so the child's CRT splits it back into exactly this. windows...
 void append_arg(std::wstring& cmd, const std::wstring& a) {
     if (!cmd.empty()) cmd += L' ';
     if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
@@ -66,7 +64,7 @@ bool same_name(const std::wstring& a, const std::wstring& b) {
            CSTR_EQUAL;
 }
 
-// Our environment plus `extra`, as the sorted block CreateProcessW wants.
+// CreateProcessW wants the block sorted
 std::vector<wchar_t> environment_block(const std::vector<std::pair<std::string, std::string>>& extra) {
     std::vector<std::wstring> vars;
     if (wchar_t* env = GetEnvironmentStringsW()) {
@@ -128,8 +126,7 @@ int run_process(const ProcessSpec& spec, const std::function<bool(const char*, s
     }
     for (HANDLE h : {in_w, out_r, err_r}) SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
 
-    // The program inherits exactly these three handles, not the pipes of
-    // other programs that other threads start at the same time.
+    // only these three handles get inherited, not other threads' pipes
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
     std::vector<char> attr_buf(attr_size);
@@ -150,8 +147,7 @@ int run_process(const ProcessSpec& spec, const std::function<bool(const char*, s
     for (const std::string& a : spec.args) append_arg(cmd, widen(a));
     std::vector<wchar_t> env = environment_block(spec.env);
     DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-    // From the window program: no console window. From the command line
-    // the program shares the console (ssh asks for passwords there).
+    // GUI: no console window. CLI: shares the console (ssh password prompts)
     if (!GetConsoleWindow()) flags |= CREATE_NO_WINDOW;
     PROCESS_INFORMATION pi{};
     const std::wstring app = widen(spec.args[0]);
@@ -201,7 +197,7 @@ int run_process(const ProcessSpec& spec, const std::function<bool(const char*, s
     std::vector<char> buf(64 * 1024);
     DWORD n = 0;
     while (ReadFile(out_r, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr) && n) {
-        if (!stop && !on_output(buf.data(), n)) stop = true; // read on until it has ended
+        if (!stop && !on_output(buf.data(), n)) stop = true; // keep reading until it's done
     }
     watcher.join();
     err_reader.join();
@@ -213,6 +209,149 @@ int run_process(const ProcessSpec& spec, const std::function<bool(const char*, s
     CloseHandle(pi.hProcess);
     errors = std::move(err_text);
     return stop ? -1 : static_cast<int>(code);
+}
+
+struct Process::Impl {
+    HANDLE proc = nullptr, in = nullptr, out = nullptr, err = nullptr;
+    std::thread err_reader;
+    mutable std::mutex mu;
+    std::string err_text;
+    bool killed = false;
+};
+
+Process::Process() : impl_(std::make_unique<Impl>()) {}
+
+Process::~Process() {
+    kill();
+    wait();
+}
+
+bool Process::start(const ProcessSpec& spec, std::string& error, std::function<void(const char*, size_t)> on_stderr) {
+    if (spec.args.empty() || impl_->proc) {
+        error = "no program given";
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr, err_r = nullptr, err_w = nullptr;
+    if (!CreatePipe(&in_r, &in_w, &sa, 64 * 1024) || !CreatePipe(&out_r, &out_w, &sa, 64 * 1024) ||
+        !CreatePipe(&err_r, &err_w, &sa, 0)) {
+        error = "can't create a pipe: " + message(GetLastError());
+        for (HANDLE h : {in_r, in_w, out_r, out_w, err_r, err_w}) {
+            if (h) CloseHandle(h);
+        }
+        return false;
+    }
+    for (HANDLE h : {in_w, out_r, err_r}) SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<char> attr_buf(attr_size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size);
+    HANDLE inherit[3] = {in_r, out_w, err_w};
+    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_r;
+    si.StartupInfo.hStdOutput = out_w;
+    si.StartupInfo.hStdError = err_w;
+    si.lpAttributeList = attrs;
+    std::wstring cmd;
+    for (const std::string& a : spec.args) append_arg(cmd, widen(a));
+    std::vector<wchar_t> env = environment_block(spec.env);
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (!GetConsoleWindow()) flags |= CREATE_NO_WINDOW;
+    PROCESS_INFORMATION pi{};
+    const std::wstring app = widen(spec.args[0]);
+    const BOOL ok = CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, env.data(), nullptr,
+                                   &si.StartupInfo, &pi);
+    const DWORD start_error = GetLastError();
+    DeleteProcThreadAttributeList(attrs);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (!ok) {
+        CloseHandle(in_w);
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        error = "can't start " + spec.args[0] + ": " + message(start_error);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    impl_->proc = pi.hProcess;
+    impl_->in = in_w;
+    impl_->out = out_r;
+    impl_->err = err_r;
+    Impl* im = impl_.get();
+    im->err_reader = std::thread([im, on_stderr] {
+        char b[4096];
+        DWORD n = 0;
+        while (ReadFile(im->err, b, sizeof(b), &n, nullptr) && n) {
+            if (on_stderr) on_stderr(b, n);
+            std::lock_guard<std::mutex> lock(im->mu);
+            im->err_text.append(b, n);
+            if (im->err_text.size() > 65536) im->err_text.erase(0, im->err_text.size() - 65536);
+        }
+    });
+    return true;
+}
+
+bool Process::write(const char* p, size_t n) {
+    if (!impl_->in) return false;
+    while (n) {
+        DWORD w = 0;
+        if (!WriteFile(impl_->in, p, static_cast<DWORD>(std::min<size_t>(n, 1u << 20)), &w, nullptr) || w == 0) return false;
+        p += w;
+        n -= w;
+    }
+    return true;
+}
+
+void Process::close_input() {
+    if (impl_->in) CloseHandle(impl_->in);
+    impl_->in = nullptr;
+}
+
+size_t Process::read(char* buf, size_t n) {
+    if (!impl_->out) return 0;
+    DWORD got = 0;
+    if (!ReadFile(impl_->out, buf, static_cast<DWORD>(std::min<size_t>(n, 1u << 20)), &got, nullptr)) return 0;
+    return got;
+}
+
+void Process::kill() {
+    if (!impl_->proc) return;
+    if (WaitForSingleObject(impl_->proc, 0) == WAIT_TIMEOUT) {
+        impl_->killed = true;
+        TerminateProcess(impl_->proc, 1);
+    }
+}
+
+int Process::wait() {
+    if (!impl_->proc) return -1;
+    close_input();
+    WaitForSingleObject(impl_->proc, INFINITE);
+    if (impl_->err_reader.joinable()) impl_->err_reader.join();
+    DWORD code = 1;
+    GetExitCodeProcess(impl_->proc, &code);
+    CloseHandle(impl_->proc);
+    impl_->proc = nullptr;
+    for (HANDLE* h : {&impl_->out, &impl_->err}) {
+        if (*h) CloseHandle(*h);
+        *h = nullptr;
+    }
+    return impl_->killed ? -1 : static_cast<int>(code);
+}
+
+std::string Process::errors() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->err_text;
+}
+
+uint64_t free_space(const std::filesystem::path& path) {
+    ULARGE_INTEGER avail{};
+    if (!GetDiskFreeSpaceExW(path.c_str(), &avail, nullptr, nullptr)) return UINT64_MAX;
+    return avail.QuadPart;
 }
 
 std::filesystem::path find_program(const std::string& name) {
@@ -235,7 +374,7 @@ std::filesystem::path find_program(const std::string& name) {
             if (b == std::wstring::npos) b = path.size();
             std::wstring dir = path.substr(a, b - a);
             dir.erase(std::remove(dir.begin(), dir.end(), L'"'), dir.end());
-            // Only absolute folders: never the current one.
+            // absolute folders only, never cwd
             if (!dir.empty() && std::filesystem::path(dir).is_absolute()) dirs.emplace_back(dir);
             a = b + 1;
         }
@@ -262,7 +401,7 @@ std::filesystem::path self_path() {
 
 bool stdin_is_terminal() {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
-    if (h == nullptr || h == INVALID_HANDLE_VALUE) return true; // nothing to read
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) return true;
     const DWORD type = GetFileType(h);
     return type == FILE_TYPE_CHAR || type == FILE_TYPE_UNKNOWN;
 }
@@ -278,7 +417,7 @@ size_t read_stdin(char* buf, size_t n) {
     if (h == nullptr || h == INVALID_HANDLE_VALUE) return 0;
     DWORD got = 0;
     const DWORD want = static_cast<DWORD>(std::min<size_t>(n, 1u << 30));
-    if (!ReadFile(h, buf, want, &got, nullptr)) return 0; // ERROR_BROKEN_PIPE: the writer is done
+    if (!ReadFile(h, buf, want, &got, nullptr)) return 0; // broken pipe = writer is done
     return got;
 }
 
