@@ -45,6 +45,8 @@ struct Config {
 class Out {
 public:
     explicit Out(FILE* f) : f_(f) { buf_.reserve(1 << 16); }
+    // Collects into `s` instead (formatting on other threads).
+    explicit Out(std::string* s) : f_(nullptr), str_(s) { buf_.reserve(1 << 16); }
     ~Out() { flush(); }
     Out& operator<<(std::string_view s) {
         buf_.append(s.data(), s.size());
@@ -56,6 +58,11 @@ public:
         return *this;
     }
     void flush() {
+        if (str_) {
+            str_->append(buf_);
+            buf_.clear();
+            return;
+        }
         if (!buf_.empty()) std::fwrite(buf_.data(), 1, buf_.size(), f_);
         buf_.clear();
         std::fflush(f_);
@@ -63,6 +70,7 @@ public:
 
 private:
     FILE* f_;
+    std::string* str_ = nullptr;
     std::string buf_;
 };
 
@@ -88,6 +96,19 @@ public:
 
 private:
     void print_pending(uint64_t next_line);
+    // Lines without context lines are collected in batches and formatted
+    // on several threads (reading each line back and highlighting it is
+    // most of the work for large outputs); they are written in order.
+    struct Batch;
+    struct Workers;
+    void submit();
+    void write_ready(bool all);
+    void format_batch(Batch& b, inspect::LineReader& rd, inspect::Highlighter* hl) const;
+    std::vector<inspect::Match> batch_;
+    std::unique_ptr<Workers> workers_;
+    std::string path_;
+    inspect::SourceEncoding enc_ = inspect::SourceEncoding::Auto;
+    uint64_t data_start_ = 0;
 
     Out& out_;
     const Config& cfg_;

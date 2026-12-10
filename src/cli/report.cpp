@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 namespace fastlog::cli {
 
@@ -274,7 +278,109 @@ LinePrinter::LinePrinter(Out& out, const Config& cfg, std::string filename)
     if (cfg.query && cfg.query->has_text_criteria()) hl_ = std::make_unique<inspect::Highlighter>(*cfg.query);
 }
 
-LinePrinter::~LinePrinter() = default;
+struct LinePrinter::Batch {
+    std::vector<inspect::Match> matches;
+    std::string text;
+    bool done = false;
+};
+
+struct LinePrinter::Workers {
+    std::mutex mu;
+    std::condition_variable work, done;
+    std::deque<std::shared_ptr<Batch>> todo;    // not started yet
+    std::deque<std::shared_ptr<Batch>> pending; // not written yet, in order
+    std::vector<std::thread> threads;
+    bool stop = false;
+};
+
+namespace {
+constexpr size_t kBatchLines = 8192;
+}
+
+LinePrinter::~LinePrinter() {
+    if (!workers_) return;
+    {
+        std::lock_guard<std::mutex> lock(workers_->mu);
+        workers_->stop = true;
+    }
+    workers_->work.notify_all();
+    for (std::thread& t : workers_->threads) t.join();
+}
+
+void LinePrinter::format_batch(Batch& b, inspect::LineReader& rd, inspect::Highlighter* hl) const {
+    Out o(&b.text);
+    for (const inspect::Match& m : b.matches) {
+        bool tr = false;
+        const std::string t = rd.text_at(m.offset, 64 * 1024, &tr);
+        print_line(o, cfg_, filename_, m.line, ':', m.level, t, tr, true, hl);
+    }
+    o.flush();
+}
+
+void LinePrinter::submit() {
+    if (batch_.empty()) return;
+    auto b = std::make_shared<Batch>();
+    b->matches.swap(batch_);
+    if (!workers_) {
+        unsigned n = std::thread::hardware_concurrency();
+        n = std::max(1u, std::min(n, 8u));
+        workers_ = std::make_unique<Workers>();
+        for (unsigned i = 0; i < n; ++i) {
+            workers_->threads.emplace_back([this] {
+                inspect::LineReader rd;
+                const bool ok = rd.open(std::filesystem::u8path(path_), enc_, data_start_);
+                std::unique_ptr<inspect::Highlighter> hl;
+                if (cfg_.query && cfg_.query->has_text_criteria()) hl = std::make_unique<inspect::Highlighter>(*cfg_.query);
+                Workers& w = *workers_;
+                for (;;) {
+                    std::shared_ptr<Batch> job;
+                    {
+                        std::unique_lock<std::mutex> lock(w.mu);
+                        w.work.wait(lock, [&] { return w.stop || !w.todo.empty(); });
+                        if (w.todo.empty()) return;
+                        job = std::move(w.todo.front());
+                        w.todo.pop_front();
+                    }
+                    if (ok) format_batch(*job, rd, hl.get());
+                    {
+                        std::lock_guard<std::mutex> lock(w.mu);
+                        job->done = true;
+                    }
+                    w.done.notify_all();
+                }
+            });
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(workers_->mu);
+        workers_->todo.push_back(b);
+        workers_->pending.push_back(b);
+    }
+    workers_->work.notify_one();
+    write_ready(false);
+}
+
+// Writes the finished batches at the front; waits for them if too many are
+// in flight (memory) or `all`.
+void LinePrinter::write_ready(bool all) {
+    if (!workers_) return;
+    Workers& w = *workers_;
+    const size_t limit = all ? 0 : 3 * w.threads.size();
+    for (;;) {
+        std::shared_ptr<Batch> front;
+        {
+            std::unique_lock<std::mutex> lock(w.mu);
+            if (w.pending.empty()) return;
+            if (!w.pending.front()->done) {
+                if (w.pending.size() <= limit) return;
+                w.done.wait(lock, [&] { return w.pending.front()->done; });
+            }
+            front = std::move(w.pending.front());
+            w.pending.pop_front();
+        }
+        out_ << front->text;
+    }
+}
 
 void LinePrinter::begin(const std::string& path_utf8, uint64_t data_start, int utf16) {
     open(path_utf8, utf16 == 1   ? inspect::SourceEncoding::Utf16LE
@@ -284,6 +390,9 @@ void LinePrinter::begin(const std::string& path_utf8, uint64_t data_start, int u
 }
 
 void LinePrinter::open(const std::string& path_utf8, inspect::SourceEncoding enc, uint64_t data_start) {
+    path_ = path_utf8;
+    enc_ = enc;
+    data_start_ = data_start;
     rd_ = std::make_unique<inspect::LineReader>();
     failed_ = !rd_->open(std::filesystem::u8path(path_utf8), enc, data_start);
     if (failed_) std::fprintf(stderr, "%s: %s\n", filename_.c_str(), rd_->describe_error().c_str());
@@ -291,6 +400,12 @@ void LinePrinter::open(const std::string& path_utf8, inspect::SourceEncoding enc
 
 void LinePrinter::match(const inspect::Match& m) {
     if (failed_ || count_ >= cfg_.max_count) return;
+    if (!cfg_.before && !cfg_.after) { // no context: in batches
+        batch_.push_back(m);
+        ++count_;
+        if (batch_.size() >= kBatchLines) submit();
+        return;
+    }
     if (have_pending_) print_pending(m.line);
     pending_ = m;
     have_pending_ = true;
@@ -300,6 +415,17 @@ void LinePrinter::match(const inspect::Match& m) {
 void LinePrinter::finish() {
     if (have_pending_) print_pending(UINT64_MAX);
     have_pending_ = false;
+    if (!batch_.empty()) {
+        if (workers_) {
+            submit();
+        } else if (!failed_ && rd_) { // a small output: here
+            Batch b;
+            b.matches.swap(batch_);
+            format_batch(b, *rd_, hl_.get());
+            out_ << b.text;
+        }
+    }
+    write_ready(true);
 }
 
 // Prints the pending match with the context lines around it; the lines

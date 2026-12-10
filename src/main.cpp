@@ -551,31 +551,55 @@ int main(int argc, char* argv[]) {
                         }
                     }
                 }
-                platform::catch_interrupt(); // Ctrl+C: stop the transfer, remove the temporary file
-                const bool show = platform::stderr_is_terminal() && src->kind() != io::Source::Kind::Stdin;
-                const auto t_start = std::chrono::steady_clock::now();
-                bool shown = false;
-                auto progress = [&](uint64_t n) {
-                    if (!show || std::chrono::steady_clock::now() - t_start < std::chrono::seconds(1)) return;
-                    std::fprintf(stderr, "\r%s: %s received   ", src->name().c_str(), cli::format_bytes(n).c_str());
-                    shown = true;
-                };
-                // Following standard input: whatever comes in the first moment
-                // counts as already there (for --tail), the rest as new.
-                const bool ok = src->fetch(err, progress, follow && src->kind() == io::Source::Kind::Stdin ? 300 : 0);
-                if (shown) std::fprintf(stderr, "\r%60s\r", "");
-                if (platform::interrupted()) return 130;
-                if (!ok) {
-                    std::cerr << "Error: " << err << "\n";
-                    any_failed = true;
-                    continue;
+                // A folder or pattern on an SFTP/FTP server: every file in it.
+                std::vector<std::shared_ptr<io::Source>> parts;
+                if (src->is_listing()) {
+                    const std::vector<std::string> names = src->list(err);
+                    if (names.empty()) {
+                        std::cerr << "Error: " << err << "\n";
+                        any_failed = true;
+                        continue;
+                    }
+                    any_directory = true;
+                    for (const std::string& name : names) {
+                        auto e = src->open_entry(name, err);
+                        if (!e) {
+                            std::cerr << "Error: " << err << "\n";
+                            any_failed = true;
+                            continue;
+                        }
+                        parts.push_back(std::move(e));
+                    }
+                } else {
+                    parts.push_back(src);
                 }
-                if (implicit_stdin && src->size() == 0 && src->ended()) {
-                    print_usage(std::cerr); // nothing was piped in
-                    return 1;
+                for (auto& part : parts) {
+                    platform::catch_interrupt(); // Ctrl+C: stop the transfer, remove the temporary file
+                    const bool show = platform::stderr_is_terminal() && part->kind() != io::Source::Kind::Stdin;
+                    const auto t_start = std::chrono::steady_clock::now();
+                    bool shown = false;
+                    auto progress = [&](uint64_t n) {
+                        if (!show || std::chrono::steady_clock::now() - t_start < std::chrono::seconds(1)) return;
+                        std::fprintf(stderr, "\r%s: %s received   ", part->name().c_str(), cli::format_bytes(n).c_str());
+                        shown = true;
+                    };
+                    // Following standard input: whatever comes in the first moment
+                    // counts as already there (for --tail), the rest as new.
+                    const bool ok = part->fetch(err, progress, follow && part->kind() == io::Source::Kind::Stdin ? 300 : 0);
+                    if (shown) std::fprintf(stderr, "\r%60s\r", "");
+                    if (platform::interrupted()) return 130;
+                    if (!ok) {
+                        std::cerr << "Error: " << err << "\n";
+                        any_failed = true;
+                        continue;
+                    }
+                    if (implicit_stdin && part->size() == 0 && part->ended()) {
+                        print_usage(std::cerr); // nothing was piped in
+                        return 1;
+                    }
+                    entries.push_back({part->local_path(), part->size(), multi ? part->display() : part->name()});
+                    sources.push_back(std::move(part));
                 }
-                entries.push_back({src->local_path(), src->size(), multi ? src->display() : src->name()});
-                sources.push_back(std::move(src));
                 continue;
             }
             const std::filesystem::path path = std::filesystem::u8path(p);

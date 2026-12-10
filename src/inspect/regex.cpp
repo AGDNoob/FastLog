@@ -795,6 +795,7 @@ struct RegexSearcher::Dfa {
         }
         ncls = c + 1;
         mark.assign(prog.size(), 0);
+        std::memset(first, -1, sizeof(first));
         reset();
     }
 
@@ -904,6 +905,17 @@ struct RegexSearcher::Dfa {
 
     bool dead(int s) const { return anchored && states[static_cast<size_t>(s)].pcs.empty(); }
 
+    // Can a match start with byte c (in this context)? Remembered per
+    // context and byte; a match that is empty counts.
+    bool can_start(bool at_start, bool prev_word, unsigned char c) {
+        int8_t& v = first[(at_start ? 2 : 0) | (prev_word ? 1 : 0)][c];
+        if (v < 0) {
+            const int t = step(start(at_start, prev_word), cls[c]);
+            v = ((t & 1) || !dead(t >> 1)) ? 1 : 0;
+        }
+        return v == 1;
+    }
+
     struct State {
         std::vector<uint32_t> pcs;
         uint8_t flags;
@@ -918,6 +930,7 @@ struct RegexSearcher::Dfa {
     std::vector<int8_t> eof;
     std::unordered_map<std::string, int> index;
     int starts[4] = {-1, -1, -1, -1};
+    int8_t first[4][256];
     std::vector<uint32_t> stack, ranges, mark;
     uint32_t gen = 0;
 };
@@ -954,10 +967,30 @@ bool RegexSearcher::matches_at(const char* p, size_t n, size_t pos) {
 
 bool RegexSearcher::find(const char* p, size_t n, size_t from, size_t* b, size_t* e) {
     if (!anchored_) anchored_ = std::make_unique<Dfa>(re_, true);
-    Dfa& d = *anchored_;
+    if (!search_) search_ = std::make_unique<Dfa>(re_, false);
     const auto* u = reinterpret_cast<const unsigned char*>(p);
-    for (size_t s0 = from; s0 <= n; ++s0) {
-        int s = d.start(s0 == 0, s0 > 0 && word_byte(u[s0 - 1]));
+    if (from > n) return false;
+    // Where does the first match to end (at or after `from`) end? One pass
+    // of the search automaton; none: done. The leftmost match starts no
+    // later than that, so only starts up to there are tried.
+    size_t bound = n;
+    {
+        Dfa& sd = *search_;
+        int s = sd.start(from == 0, from > 0 && word_byte(u[from - 1]));
+        size_t i = from;
+        for (; i < n; ++i) {
+            const int t = sd.step(s, sd.cls[u[i]]);
+            if (t & 1) break;
+            s = t >> 1;
+        }
+        if (i == n && !sd.at_eof(s)) return false;
+        bound = i;
+    }
+    Dfa& d = *anchored_;
+    for (size_t s0 = from; s0 <= bound; ++s0) {
+        const bool at0 = s0 == 0, pw = s0 > 0 && word_byte(u[s0 - 1]);
+        if (s0 < n && !d.can_start(at0, pw, u[s0])) continue; // no match starts with this byte
+        int s = d.start(at0, pw);
         int64_t last = -1;
         size_t i = s0;
         for (; i < n; ++i) {

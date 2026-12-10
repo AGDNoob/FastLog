@@ -50,6 +50,8 @@ struct EntryState {
     Level level = Level::None;
     int64_t time = INT64_MIN;      // the head line's time (if computed)
     int64_t last_time = INT64_MIN; // last timestamp seen in any line
+    bool gap = false; // the line above was blank, the entry may go on (Go panic)
+    bool go = false;  // the entry is a Go panic with its goroutines
 };
 
 // Columns of the "where in the file" histogram that is shown and printed.

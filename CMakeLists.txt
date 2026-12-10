@@ -63,6 +63,7 @@ add_library(fastlog_core STATIC
     src/inspect/timestamp.cpp
     src/inspect/fields.cpp
     src/inspect/textscan.cpp
+    src/inspect/search_syntax.cpp
     src/io/gzip.cpp
     src/io/temp_files.cpp
     src/io/source.cpp

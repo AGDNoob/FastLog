@@ -37,6 +37,17 @@ public:
     // nullptr and `error` if `arg` can't be used (unknown scheme, no file
     // name, curl or sftp not installed, standard input given twice).
     static std::shared_ptr<Source> open(const std::string& arg, std::string& error);
+
+    // A folder ("sftp://host/var/log/") or a pattern ("sftp://host/var/log/
+    // *.log", * and ? in the file name) on an SFTP or FTP server: list()
+    // gives the files in it (not its subfolders) that match, open_entry()
+    // a Source for one of them, with the same login. fetch(), update(),
+    // size() and live mode of a listing work on all its files (parts()),
+    // the files found the first time.
+    bool is_listing() const noexcept { return listing_; }
+    std::vector<std::shared_ptr<Source>> parts() const;
+    std::vector<std::string> list(std::string& error);
+    std::shared_ptr<Source> open_entry(const std::string& name, std::string& error) const;
     ~Source();
     Source(const Source&) = delete;
     Source& operator=(const Source&) = delete;
@@ -85,7 +96,8 @@ private:
 
     bool full_copy(std::string& error, const std::function<void(uint64_t)>& progress);
     CurlResult run_curl(const std::string& extra_config, const std::function<bool(const char*, size_t)>& sink);
-    int run_sftp(const std::string& command, std::string& errors);
+    int run_sftp(const std::string& command, std::string& errors,
+                 const std::function<bool(const char*, size_t)>& out = {});
     std::string curl_error(const CurlResult& r) const;
     std::string sftp_error(const std::string& errors) const;
     void start_stdin();
@@ -93,6 +105,11 @@ private:
 
     Kind kind_ = Kind::Stdin;
     std::string scheme_, display_, name_, user_, password_, host_, port_, url_, remote_path_;
+    bool listing_ = false;
+    mutable std::mutex parts_mu_;
+    std::vector<std::shared_ptr<Source>> parts_;
+    bool expand(std::string& error);
+    std::string dir_url_; // a listing: the folder's URL, ending in "/" (no password)
     std::filesystem::path local_, program_;
 
     std::mutex transfer_mu_; // one transfer at a time

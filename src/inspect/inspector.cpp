@@ -107,6 +107,21 @@ bool exception_like(const char* p, size_t len) noexcept {
            id.find("Throwable") != std::string_view::npos;
 }
 
+// A line of a Go panic's goroutine dump: "goroutine 1 [running]:",
+// "main.main()", "created by main.start in goroutine 1", "exit status 2".
+// (The file lines below each function start with a tab.)
+bool go_trace_line(const char* p, size_t len) noexcept {
+    if (len && p[len - 1] == '\r') --len;
+    if (starts_with(p, len, "goroutine ") || starts_with(p, len, "created by ") || starts_with(p, len, "exit status ") ||
+        starts_with(p, len, "[signal ") || starts_with(p, len, "...additional frames"))
+        return true;
+    // package.Function(args) or package.(*Type).Method(...)
+    if (len < 4 || p[len - 1] != ')') return false;
+    const void* open = std::memchr(p, '(', len);
+    const void* dot = std::memchr(p, '.', len);
+    return open && dot && dot < open && std::memchr(p, ' ', static_cast<size_t>(static_cast<const char*>(open) - p)) == nullptr;
+}
+
 uint64_t fnv1a(const std::string& s) noexcept {
     uint64_t h = 1469598103934665603ull;
     for (unsigned char c : s) {
@@ -134,6 +149,19 @@ inline void put_utf8(std::string& s, uint32_t cp) {
     }
 }
 
+// Literals that mark where some formats keep their level (Query::kShape).
+// 0, 1: see LineClass; from 2 on: level abbreviations in brackets
+// (Serilog "[10:00:00 ERR]", MySQL "[Note]"), with their levels below; from
+// kPgFirst on: PostgreSQL's "LOG:" (its info level) and the lines that add
+// to the message before them ("DETAIL:", "HINT:", ...), matched with case.
+const char* const kShapeLiterals[] = {"HTTP/", "\"level\":", "ERR]", "WRN]", "INF]", "DBG]", "FTL]",
+                                      "VRB]", "TRC]", "CRT]", "NOTE]",
+                                      "LOG:  ", "DETAIL:  ", "HINT:  ", "STATEMENT:  ", "CONTEXT:  ", "QUERY:  "};
+constexpr Level kAbbrevLevels[] = {Level::Error, Level::Warning, Level::Info,  Level::Debug, Level::Fatal,
+                                   Level::Trace, Level::Trace,   Level::Fatal, Level::Info};
+constexpr uint32_t kPgFirst = 2 + static_cast<uint32_t>(std::size(kAbbrevLevels));
+static_assert(std::size(kShapeLiterals) == kPgFirst + 6, "one level per abbreviation, then PostgreSQL");
+
 // Level field and keywords of a line, from the hits of level words and
 // keywords in it.
 struct LineClass {
@@ -145,6 +173,8 @@ struct LineClass {
     size_t json_level_pos = SIZE_MAX; // "\"level\":" (JSON logs with numeric levels)
     size_t abbrev_pos = SIZE_MAX; // "ERR]", "[Note]" ...
     uint32_t abbrev_idx = 0;
+    size_t pg_pos = SIZE_MAX;     // PostgreSQL "LOG:  ", "DETAIL:  " ...
+    uint32_t pg_idx = 0;
 
     Level keyword_level() const noexcept {
         return keywords ? ((keywords & kErrorKeywords) ? Level::Error : Level::Warning) : Level::None;
@@ -179,9 +209,13 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
             case Query::kShape:
                 if (idx == 0 && c.http_pos == SIZE_MAX) c.http_pos = rel;
                 if (idx == 1 && c.json_level_pos == SIZE_MAX) c.json_level_pos = rel;
-                if (idx >= 2 && c.abbrev_pos == SIZE_MAX && rel < 64) {
+                if (idx >= 2 && idx < kPgFirst && c.abbrev_pos == SIZE_MAX && rel < 64) {
                     c.abbrev_pos = rel;
                     c.abbrev_idx = idx - 2;
+                }
+                if (idx >= kPgFirst && c.pg_pos == SIZE_MAX && rel > 0 && rel < 160 && p[rel - 1] == ' ') {
+                    c.pg_pos = rel;
+                    c.pg_idx = idx - kPgFirst;
                 }
                 break;
             default: break;
@@ -189,14 +223,6 @@ void classify(const std::vector<Literal>& lits, const char* p, size_t len, const
     }
 }
 
-// Literals that mark where some formats keep their level (Query::kShape).
-// 0, 1: see LineClass; from 2 on: level abbreviations in brackets
-// (Serilog "[10:00:00 ERR]", MySQL "[Note]"), with their levels below.
-const char* const kShapeLiterals[] = {"HTTP/", "\"level\":", "ERR]", "WRN]", "INF]", "DBG]", "FTL]",
-                                      "VRB]", "TRC]", "CRT]", "NOTE]"};
-constexpr Level kAbbrevLevels[] = {Level::Error, Level::Warning, Level::Info,  Level::Debug, Level::Fatal,
-                                   Level::Trace, Level::Trace,   Level::Fatal, Level::Info};
-static_assert(std::size(kShapeLiterals) == 2 + std::size(kAbbrevLevels), "one level per abbreviation");
 
 inline bool dig(char c) noexcept { return c >= '0' && c <= '9'; }
 
@@ -210,6 +236,28 @@ Level letter_level(char c) noexcept {
         case 'F': case 'A': return Level::Fatal;
         default: return Level::None;
     }
+}
+
+// The status of an IIS (W3C) log line with the default fields: the line
+// starts with "2024-05-01 10:00:00 " and ends with sc-status, sc-substatus,
+// sc-win32-status and time-taken. 0 if it isn't one.
+int iis_status(const char* p, size_t len) noexcept {
+    if (len < 40 || !dig(p[0]) || p[4] != '-' || p[7] != '-' || p[10] != ' ' || p[13] != ':' || p[16] != ':' ||
+        p[19] != ' ')
+        return 0;
+    size_t i = len;
+    if (p[i - 1] == '\r') --i;
+    size_t col = 0;
+    for (int k = 0; k < 4; ++k) {
+        const size_t end = i;
+        while (i > 20 && dig(p[i - 1])) --i;
+        if (i == end || p[i - 1] != ' ') return 0;
+        col = i;
+        --i;
+    }
+    if (col + 3 >= len || p[col + 3] != ' ' || p[col] < '1' || p[col] > '5' || !dig(p[col + 1]) || !dig(p[col + 2]))
+        return 0;
+    return (p[col] - '0') * 100 + (p[col + 1] - '0') * 10 + (p[col + 2] - '0');
 }
 
 // Levels that are given by where they are in the line rather than by a
@@ -256,6 +304,10 @@ void shape_level(const char* p, size_t len, LineClass& c) noexcept {
         }
     }
     if (c.has_field) return;
+    if (c.pg_pos != SIZE_MAX && c.pg_idx == 0) return set(Level::Info, c.pg_pos); // PostgreSQL "LOG:  "
+    if (const int st = iis_status(p, len)) {
+        return set(st >= 500 ? Level::Error : st >= 400 ? Level::Warning : Level::Info, 0);
+    }
     if (len > 5 && p[4] == ':' && p[5] == ' ') {
         if (std::memcmp(p, "fail", 4) == 0) return set(Level::Error, 0);
         if (std::memcmp(p, "dbug", 4) == 0) return set(Level::Debug, 0);
@@ -352,7 +404,9 @@ Query::Query(Options o) : opt_(std::move(o)) {
     std::vector<Literal> stats, anchors, excludes;
     for (size_t i = 0; i < std::size(kLevelWords); ++i) stats.push_back({kLevelWords[i].word, false, tag(kLevelWord, i)});
     for (size_t i = 0; i < std::size(kKeywords); ++i) stats.push_back({kKeywords[i].text, false, tag(kKeyword, i)});
-    for (size_t i = 0; i < std::size(kShapeLiterals); ++i) stats.push_back({kShapeLiterals[i], i == 0, tag(kShape, i)});
+    for (size_t i = 0; i < std::size(kShapeLiterals); ++i) {
+        stats.push_back({kShapeLiterals[i], i == 0 || i >= kPgFirst, tag(kShape, i)});
+    }
     for (size_t i = 0; i < opt_.search.size(); ++i) {
         anchors.push_back({opt_.search[i], smart_sensitive(opt_.search[i], opt_.case_mode, false), tag(kSearch, i)});
     }
@@ -754,22 +808,38 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
 
     // Does the line continue the entry above (stack trace, wrapped message)?
     bool cont = false;
-    if (opt.multiline && entry_.open && !c.has_field && len > 0) {
-        const char c0 = p[0];
-        if (c0 == ' ' || c0 == '\t') {
-            cont = true;
-        } else if (starts_with(p, len, "Caused by") || starts_with(p, len, "Suppressed:") || starts_with(p, len, "...")) {
-            cont = true;
-        } else if (entry_.level >= Level::Warning && exception_like(p, len)) {
-            cont = true;
-        } else if (entry_.has_time && kw_level <= entry_.level && !starts_like_time(p, len)) {
-            cont = true;
+    bool gap = false; // a blank line that may lie inside the entry (Go panic)
+    const bool blank = len == 0 || (len == 1 && p[0] == '\r');
+    if (opt.multiline && entry_.open && !c.has_field) {
+        if (blank) {
+            gap = entry_.level >= Level::Warning;
+        } else if (entry_.gap) {
+            // After a blank line only the goroutines of a Go panic go on.
+            cont = entry_.level >= Level::Warning && go_trace_line(p, len) && (entry_.go || starts_with(p, len, "goroutine "));
+        } else {
+            const char c0 = p[0];
+            if (c0 == ' ' || c0 == '\t') {
+                cont = true;
+            } else if (starts_with(p, len, "Caused by") || starts_with(p, len, "Suppressed:") || starts_with(p, len, "...")) {
+                cont = true;
+            } else if (c.pg_pos != SIZE_MAX && c.pg_idx > 0) {
+                cont = true; // PostgreSQL "DETAIL:  ..." of the message above
+            } else if (entry_.level >= Level::Warning && exception_like(p, len)) {
+                cont = true;
+            } else if (entry_.level >= Level::Warning && (entry_.go || starts_with(p, len, "goroutine ")) &&
+                       go_trace_line(p, len)) {
+                cont = true;
+            } else if (entry_.has_time && kw_level <= entry_.level && !starts_like_time(p, len)) {
+                cont = true;
+            }
         }
+        if (cont && starts_with(p, len, "goroutine ")) entry_.go = true;
     }
 
     Level level;
     int64_t t = kNoTime;
     if (cont) {
+        entry_.gap = false;
         level = entry_.level;
         r_.continuation_lines++;
         if (q_.needs_times()) t = entry_.time != kNoTime ? entry_.time : entry_.last_time;
@@ -785,10 +855,15 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
                 if (opt.timeline) note_time(t);
             }
         }
-        entry_.open = opt.multiline && (c.has_field || ts_like || level >= Level::Warning);
-        entry_.has_time = ts_like;
-        entry_.level = level;
-        entry_.time = t;
+        if (gap) {
+            entry_.gap = true; // the entry stays open for the line after
+        } else {
+            entry_.open = opt.multiline && (c.has_field || ts_like || level >= Level::Warning);
+            entry_.has_time = ts_like;
+            entry_.level = level;
+            entry_.time = t;
+            entry_.gap = entry_.go = false;
+        }
         if (t == kNoTime && q_.needs_times()) t = entry_.last_time; // unstructured line: time of the line above
         if (level >= Level::Warning) {
             const uint64_t b = file_off / r_.pos_unit;
@@ -808,8 +883,13 @@ void ChunkInspector::process_line(const char* p, size_t len, uint64_t file_off, 
     if (opt.min_level != Level::None && level < opt.min_level) return;
     if (opt.since != kNoTime || opt.until != kNoTime) {
         if (t == kNoTime) return;
-        if (opt.since != kNoTime && t < opt.since) return;
-        if (opt.until != kNoTime && t > opt.until) return;
+        int64_t since = opt.since, until = opt.until;
+        if (is_time_of_day(t)) { // the log has no dates: compare the time of day
+            since = time_of_day(since);
+            until = opt.until == kNoTime ? kNoTime : time_of_day(opt.until);
+        }
+        if (since != kNoTime && t < since) return;
+        if (until != kNoTime && t > until) return;
     }
     r_.selected++;
     const uint8_t flags = static_cast<uint8_t>((c.keywords ? kMatchHasKeyword : 0) |

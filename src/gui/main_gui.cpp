@@ -86,7 +86,7 @@ bool parse_int(const char* s, int& out) {
 
 struct Args {
     std::vector<std::string> paths;
-    std::string screenshot, write_icon, search, browser, remote;
+    std::string screenshot, write_icon, search, browser, remote, since, until;
     int width = 1440, height = 900, scale = 100, filter = -1, threads = 0;
     long long select = -1;
     bool regex = false, bookmark = false, export_lines = false;
@@ -154,6 +154,10 @@ bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err)
                 return false;
             }
             a.select = n;
+        } else if (s == "--since" || s == "--until") {
+            const char* v = value(s.c_str());
+            if (!v) return false;
+            (s == "--since" ? a.since : a.until) = v; // screenshots: a time range as if dragged in the timeline
         } else if (s == "--remote-dialog") {
             const char* v = value("--remote-dialog");
             if (!v) return false;
@@ -191,6 +195,11 @@ int run_screenshot(const Args& a) {
         if (a.filter >= 0) app.set_level_filter(a.filter);
         if (a.regex) app.set_regex(true);
         if (!a.search.empty()) app.set_search(a.search);
+        if (!a.since.empty() || !a.until.empty()) {
+            const int64_t now = fastlog::inspect::local_now_ms();
+            app.set_time_range(fastlog::inspect::parse_user_time(a.since, now, false),
+                               fastlog::inspect::parse_user_time(a.until, now, true));
+        }
         app.wait_idle();
     }
     // first frame lays out (rows per page etc.), the second uses it

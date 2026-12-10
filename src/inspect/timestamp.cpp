@@ -8,8 +8,6 @@ namespace fastlog::inspect {
 
 namespace {
 
-constexpr int64_t kMsPerDay = 86400000;
-
 inline bool dig(char c) noexcept { return c >= '0' && c <= '9'; }
 
 // Reads exactly `w` digits at p[i].
@@ -193,6 +191,15 @@ int64_t glog(const char* p, size_t n, int year) noexcept {
     return make(year, mo, d, h, mi, s, ms);
 }
 
+// 10:15:30[.123] with no date (logback's default pattern): a time on day 0
+// (1970-01-01), which format_time() prints without a date.
+int64_t day_time(const char* p, size_t n, size_t i) noexcept {
+    int h, mi, s, ms;
+    if (!clock(p, n, i, h, mi, s, ms, true) || !valid(1970, 1, 1, h, mi, s)) return kNoTime;
+    if (i < n && (dig(p[i]) || p[i] == ':' || p[i] == '-' || p[i] == '/')) return kNoTime;
+    return make(1970, 1, 1, h, mi, s, ms);
+}
+
 // 10 digits (seconds) or 13 (milliseconds), 2000..2100.
 int64_t epoch(const char* p, size_t n, size_t i) noexcept {
     size_t j = i;
@@ -259,6 +266,7 @@ int64_t parse_line_time(const char* p, size_t n, int default_year) noexcept {
             if (i == 0 || p[i - 1] == '[' || p[i - 1] == '=' || (p[i - 1] == ':' && i >= 2 && p[i - 2] == '"')) {
                 if ((t = epoch(p, n, i)) != kNoTime) return t;
             }
+            if ((i == 0 || (i == 1 && p[0] == '[')) && (t = day_time(p, n, i)) != kNoTime) return t;
         } else if (c >= 'A' && c <= 'S' && month_of(p, n, i)) {
             ++tries;
             const int64_t t = syslog(p, n, i, default_year);
@@ -324,6 +332,14 @@ int64_t parse_user_time(const std::string& s, int64_t now_ms, bool end_of_range)
 
 std::string format_time(int64_t ms, bool with_ms) {
     if (ms == kNoTime) return "";
+    if (is_time_of_day(ms)) { // a log with times but no dates
+        char buf[24];
+        const int h = static_cast<int>(ms / 3600000), mi = static_cast<int>(ms / 60000 % 60),
+                  s = static_cast<int>(ms / 1000 % 60);
+        if (with_ms) std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d", h, mi, s, static_cast<int>(ms % 1000));
+        else std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, mi, s);
+        return buf;
+    }
     int64_t days = ms >= 0 ? ms / kMsPerDay : (ms - kMsPerDay + 1) / kMsPerDay;
     int64_t rem = ms - days * kMsPerDay;
     // civil_from_days

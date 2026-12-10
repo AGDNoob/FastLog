@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace fastlog::inspect {
 
@@ -31,6 +33,11 @@ bool parse_field_cond(const std::string& expr, FieldCond& out, std::string& erro
 bool find_field(const char* p, size_t n, const std::string& key, std::string_view& value) noexcept;
 
 bool eval_field(const FieldCond& c, const char* p, size_t n) noexcept;
+
+// The fields of a line, in order: the members of a JSON object (from the
+// first "{" on; nested objects and arrays as their text), or else its
+// key=value pairs (logfmt). Empty if there are fewer than two.
+std::vector<std::pair<std::string, std::string>> line_fields(std::string_view line);
 
 // Leading number of `s` ("250ms" -> 250). false if `s` doesn't start with one.
 bool leading_number(std::string_view s, double& v) noexcept;

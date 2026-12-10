@@ -205,4 +205,143 @@ bool eval_field(const FieldCond& c, const char* p, size_t n) noexcept {
     }
 }
 
+namespace {
+
+void skip_ws(std::string_view s, size_t& i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+}
+
+// A JSON string at s[i] (on the opening quote), decoded (\uXXXX: ASCII
+// only, else kept as written).
+bool json_string(std::string_view s, size_t& i, std::string& out) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size() && s[i] != '"') {
+        char c = s[i++];
+        if (c == '\\' && i < s.size()) {
+            c = s[i++];
+            switch (c) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': case 'f': out += ' '; break;
+                case 'u':
+                    if (i + 4 <= s.size()) {
+                        unsigned v = 0;
+                        bool ok = true;
+                        for (int k = 0; k < 4; ++k) {
+                            const char h = s[i + k];
+                            v <<= 4;
+                            if (h >= '0' && h <= '9') v |= static_cast<unsigned>(h - '0');
+                            else if ((h | 0x20) >= 'a' && (h | 0x20) <= 'f') v |= static_cast<unsigned>((h | 0x20) - 'a' + 10);
+                            else ok = false;
+                        }
+                        if (ok && v >= 0x20 && v < 0x80) out += static_cast<char>(v);
+                        else out.append("\\u").append(s.substr(i, 4));
+                        i += 4;
+                    }
+                    break;
+                default: out += c;
+            }
+        } else {
+            out += c;
+        }
+    }
+    if (i >= s.size()) return false;
+    ++i;
+    return true;
+}
+
+// Any JSON value at s[i]: strings decoded, the rest as written.
+bool json_value(std::string_view s, size_t& i, std::string& out) {
+    if (i >= s.size()) return false;
+    if (s[i] == '"') return json_string(s, i, out);
+    const size_t b = i;
+    if (s[i] == '{' || s[i] == '[') {
+        int depth = 0;
+        bool in_str = false;
+        for (; i < s.size(); ++i) {
+            const char c = s[i];
+            if (in_str) {
+                if (c == '\\') ++i;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == '{' || c == '[') ++depth;
+            else if ((c == '}' || c == ']') && --depth == 0) {
+                ++i;
+                break;
+            }
+        }
+        out = std::string(s.substr(b, i - b));
+        return depth == 0;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ' ') ++i;
+    out = std::string(s.substr(b, i - b));
+    return !out.empty();
+}
+
+std::vector<std::pair<std::string, std::string>> json_fields(std::string_view s, size_t i) {
+    std::vector<std::pair<std::string, std::string>> out;
+    ++i; // '{'
+    std::string k, v;
+    for (;;) {
+        skip_ws(s, i);
+        if (i < s.size() && s[i] == '}') break;
+        if (!json_string(s, i, k)) break;
+        skip_ws(s, i);
+        if (i >= s.size() || s[i] != ':') break;
+        ++i;
+        skip_ws(s, i);
+        if (!json_value(s, i, v)) break;
+        out.push_back({k, v});
+        skip_ws(s, i);
+        if (i < s.size() && s[i] == ',') {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    return out;
+}
+
+} // anonymous namespace
+
+std::vector<std::pair<std::string, std::string>> line_fields(std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+    const size_t brace = line.find("{\"");
+    if (brace != std::string_view::npos) {
+        auto f = json_fields(line, brace);
+        if (f.size() >= 2) return f;
+    }
+    // key=value pairs
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t i = 0;
+    const size_t n = line.size();
+    while (i < n) {
+        while (i < n && line[i] == ' ') ++i;
+        const size_t kb = i;
+        while (i < n && key_char(line[i]) && line[i] != '/') ++i;
+        if (i > kb && i < n && line[i] == '=' && (kb == 0 || line[kb - 1] == ' ')) {
+            const std::string key(line.substr(kb, i - kb));
+            ++i;
+            std::string v;
+            if (i < n && line[i] == '"') {
+                if (!json_string(line, i, v)) break;
+            } else {
+                const size_t vb = i;
+                while (i < n && line[i] != ' ') ++i;
+                v = std::string(line.substr(vb, i - vb));
+            }
+            out.push_back({key, v});
+            continue;
+        }
+        while (i < n && line[i] != ' ') ++i; // not a pair: skip the word
+    }
+    if (out.size() < 2) out.clear();
+    return out;
+}
+
 } // namespace fastlog::inspect

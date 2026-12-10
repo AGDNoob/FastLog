@@ -216,6 +216,11 @@ bool Source::ended() const {
 }
 
 uint64_t Source::size() const {
+    if (listing_) {
+        uint64_t n = 0;
+        for (const auto& p : parts()) n += p->size();
+        return n;
+    }
     if (stdin_) {
         std::lock_guard<std::mutex> lock(stdin_->mu);
         return stdin_->size;
@@ -279,12 +284,20 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
             return nullptr;
         }
     }
-    const std::string bare_path = path.substr(0, path.find_first_of("?#"));
-    if (bare_path.empty() || bare_path.back() == '/') {
-        error = "the URL must name a file, not a folder: " + arg;
-        return nullptr;
+    // A "?" in an FTP or SFTP URL is part of a file pattern, not a query.
+    const bool listable = s->scheme_ == "sftp" || s->scheme_ == "ftp" || s->scheme_ == "ftps";
+    std::string bare_path = path.substr(0, path.find_first_of(listable ? "#" : "?#"));
+    if (bare_path.empty()) bare_path = "/";
+    const std::string last = bare_path.substr(bare_path.rfind('/') + 1);
+    if (last.empty() || last.find_first_of("*?") != std::string::npos) {
+        if (!listable) {
+            error = "a web server can't list a folder; give the address of the log file: " + arg;
+            return nullptr;
+        }
+        s->listing_ = true;
+        s->dir_url_ = s->scheme_ + "://" + hostport + bare_path.substr(0, bare_path.rfind('/') + 1);
     }
-    s->name_ = percent_decode(bare_path.substr(bare_path.rfind('/') + 1));
+    s->name_ = percent_decode(last);
     s->url_ = s->scheme_ + "://" + hostport + path;
     s->display_ = s->scheme_ + "://" + (s->user_.empty() ? "" : s->user_ + "@") + hostport + path;
 
@@ -292,8 +305,9 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
         s->kind_ = Kind::Sftp;
         // sftp://host/var/log/x is /var/log/x; sftp://host/~/logs/x is
         // logs/x in the home folder (as curl reads it).
-        std::string p = percent_decode(bare_path);
+        std::string p = percent_decode(s->listing_ ? bare_path.substr(0, bare_path.rfind('/') + 1) : bare_path);
         if (p.rfind("/~/", 0) == 0) p = p.substr(3);
+        if (p.empty()) p = ".";
         s->remote_path_ = p;
         s->program_ = platform::find_program("sftp");
         if (s->program_.empty()) {
@@ -408,7 +422,8 @@ std::string Source::curl_error(const CurlResult& r) const {
     return where + (m.empty() ? "transfer failed (curl " + std::to_string(r.rc) + ")" : m);
 }
 
-int Source::run_sftp(const std::string& command, std::string& errors) {
+int Source::run_sftp(const std::string& command, std::string& errors,
+                     const std::function<bool(const char*, size_t)>& out) {
     platform::ProcessSpec spec;
     // BatchMode=no before -b: sftp adds BatchMode=yes for -b, and ssh takes
     // the first value given, so passwords can still be asked for (by us).
@@ -425,7 +440,122 @@ int Source::run_sftp(const std::string& command, std::string& errors) {
     spec.env = {{"SSH_ASKPASS", self}, {"SSH_ASKPASS_REQUIRE", "force"}, {"FASTLOG_ASKPASS", "1"}};
     if (!password_.empty()) spec.env.push_back({"FASTLOG_ASKPASS_SECRET", password_});
     if (!std::getenv("DISPLAY")) spec.env.push_back({"DISPLAY", ":0"}); // older ssh only asks askpass with one
+    if (out) return platform::run_process(spec, out, errors, &cancel_);
     return platform::run_process(spec, [](const char*, size_t) { return true; }, errors, &cancel_);
+}
+
+namespace {
+
+// * and ? (any run of characters, one character).
+bool wildcard(const char* p, const char* s) {
+    for (; *p; ++p, ++s) {
+        if (*p == '*') {
+            while (p[1] == '*') ++p;
+            if (!p[1]) return true;
+            for (; *s; ++s) {
+                if (wildcard(p + 1, s)) return true;
+            }
+            return false;
+        }
+        if (!*s || (*p != '?' && *p != *s)) return false;
+    }
+    return !*s;
+}
+
+// The files of a directory listing ("ls -l" style, also the DOS style of
+// IIS FTP): names of regular files and links, not of folders.
+std::vector<std::string> listed_files(const std::string& text) {
+    std::vector<std::string> out;
+    for (std::string l : lines_of(text)) {
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.empty()) continue;
+        std::vector<std::pair<size_t, size_t>> f; // fields: start, end
+        size_t i = 0;
+        const bool dos = std::isdigit(static_cast<unsigned char>(l[0])) != 0;
+        const size_t before_name = dos ? 3 : 8;
+        while (i < l.size() && f.size() < before_name) {
+            while (i < l.size() && l[i] == ' ') ++i;
+            const size_t b = i;
+            while (i < l.size() && l[i] != ' ') ++i;
+            if (i > b) f.push_back({b, i});
+        }
+        while (i < l.size() && l[i] == ' ') ++i;
+        if (f.size() < before_name || i >= l.size()) continue;
+        std::string name = l.substr(i);
+        if (dos) {
+            if (l.compare(f[2].first, 5, "<DIR>") == 0) continue;
+        } else {
+            const char type = l[0];
+            if (type != '-' && type != 'l') continue; // folders, devices
+            if (type == 'l') name = name.substr(0, name.find(" -> "));
+        }
+        name = name.substr(name.rfind('/') + 1); // sftp lists "dir/name"
+        if (name.empty() || name[0] == '.') continue;
+        out.push_back(name);
+    }
+    return out;
+}
+
+std::string percent_encode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string o;
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            o += static_cast<char>(c);
+        } else {
+            o += '%';
+            o += hex[c >> 4];
+            o += hex[c & 15];
+        }
+    }
+    return o;
+}
+
+} // namespace
+
+std::vector<std::string> Source::list(std::string& error) {
+    std::lock_guard<std::mutex> lock(transfer_mu_);
+    std::string text;
+    auto sink = [&](const char* p, size_t n) {
+        if (text.size() < (16u << 20)) text.append(p, n);
+        return true;
+    };
+    if (kind_ == Kind::Sftp) {
+        std::string errors;
+        // "@": no echo of the command
+        if (run_sftp("@ls -l " + sftp_quote(remote_path_), errors, sink) != 0) {
+            error = sftp_error(errors);
+            if (contains(errors, "not found")) error = host_ + ": folder not found: " + remote_path_;
+            return {};
+        }
+    } else {
+        const std::string file_url = url_;
+        url_ = dir_url_;
+        const CurlResult r = run_curl("", sink);
+        url_ = file_url;
+        if (r.rc != 0) {
+            error = curl_error(r);
+            if (r.rc == 9 || r.rc == 78) error = host_ + ": folder not found or no access: " + dir_url_;
+            return {};
+        }
+    }
+    const std::string pattern = name_.empty() ? "*" : name_;
+    std::vector<std::string> names;
+    for (const std::string& n : listed_files(text)) {
+        if (wildcard(pattern.c_str(), n.c_str())) names.push_back(n);
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    if (names.empty()) error = host_ + ": no files match " + (name_.empty() ? dir_url_ : dir_url_ + name_);
+    return names;
+}
+
+std::shared_ptr<Source> Source::open_entry(const std::string& name, std::string& error) const {
+    auto s = open(dir_url_ + percent_encode(name), error);
+    if (!s) return nullptr;
+    s->set_user(user_);
+    s->set_password(password_);
+    return s;
 }
 
 std::string Source::sftp_error(const std::string& errors) const {
@@ -516,7 +646,45 @@ bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& 
     return true;
 }
 
+std::vector<std::shared_ptr<Source>> Source::parts() const {
+    std::lock_guard<std::mutex> lock(parts_mu_);
+    return parts_;
+}
+
+bool Source::expand(std::string& error) {
+    if (!parts().empty()) return true;
+    const std::vector<std::string> names = list(error);
+    if (names.empty()) return false;
+    std::vector<std::shared_ptr<Source>> got;
+    for (const std::string& n : names) {
+        auto p = open_entry(n, error);
+        if (!p) return false;
+        got.push_back(std::move(p));
+    }
+    std::lock_guard<std::mutex> lock(parts_mu_);
+    parts_ = std::move(got);
+    return true;
+}
+
 bool Source::fetch(std::string& error, const std::function<void(uint64_t)>& progress, unsigned idle_ms) {
+    if (listing_) { // every file; those that could be copied are there even if one failed
+        if (!expand(error)) return false;
+        uint64_t done = 0;
+        std::string first_error;
+        for (const auto& p : parts()) {
+            if (cancel_) break;
+            std::string e;
+            if (!p->fetched()) {
+                std::function<void(uint64_t)> part_progress;
+                if (progress) part_progress = [&](uint64_t n) { progress(done + n); };
+                if (!p->fetch(e, part_progress) && first_error.empty()) first_error = e;
+            }
+            if (p->fetched()) fetched_ = true;
+            done += p->size();
+        }
+        error = first_error;
+        return first_error.empty() && !cancel_;
+    }
     if (kind_ == Kind::Stdin) {
         const bool ok = wait_stdin(error, progress, idle_ms);
         fetched_ = true;
@@ -529,6 +697,25 @@ bool Source::fetch(std::string& error, const std::function<void(uint64_t)>& prog
 }
 
 Source::Change Source::update(std::string& error) {
+    if (listing_) {
+        if (!expand(error)) return Change::Failed;
+        Change result = Change::None;
+        size_t failed = 0;
+        const auto ps = parts();
+        for (const auto& p : ps) {
+            if (cancel_) return Change::Failed;
+            std::string e;
+            const Change c = p->update(e);
+            if (c == Change::Failed) {
+                ++failed;
+                if (error.empty()) error = e;
+            } else if (c == Change::Replaced || (c == Change::Grew && result != Change::Replaced)) {
+                result = c;
+            }
+            if (p->fetched()) fetched_ = true;
+        }
+        return failed == ps.size() ? Change::Failed : result;
+    }
     if (kind_ == Kind::Stdin) return Change::None;
     std::lock_guard<std::mutex> lock(transfer_mu_);
     if (!fetched_) {
@@ -676,9 +863,12 @@ void Source::stop_live() {
         pump_stop_ = true;
     }
     cancel_ = true; // a transfer under way is stopped
+    const auto ps = parts();
+    for (const auto& p : ps) p->cancel_ = true;
     pump_cv_.notify_all();
     pump_.join();
     cancel_ = false;
+    for (const auto& p : ps) p->cancel_ = false;
     std::lock_guard<std::mutex> el(error_mu_);
     last_error_.clear();
 }

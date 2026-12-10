@@ -64,6 +64,12 @@ public:
         return notice_;
     }
     void show_browser(const std::string& dir);
+    // The time range of the timeline (tests): only lines in [since, until].
+    void set_time_range(int64_t since, int64_t until) {
+        range_since_ = since;
+        range_until_ = until;
+        request_analysis();
+    }
     // Live mode (tests): switch it, and look for changes now.
     void set_live(bool on) {
         if (on != live_) toggle_live();
@@ -224,10 +230,25 @@ private:
     std::unordered_map<uint64_t, std::string> text_cache_;
     std::string empty_;
 
-    // detail pane context of the selected line
+    // detail pane: the selected line's entry (with its stack trace) and the
+    // lines around it; the fields of a JSON or key=value line
     int64_t detail_row_ = -2;
     std::vector<std::pair<uint64_t, std::string>> detail_lines_; // line number, text
     uint64_t detail_line_ = 0;
+    uint64_t detail_entry_first_ = 0, detail_entry_last_ = 0; // line numbers
+    std::vector<std::pair<std::string, std::string>> detail_fields_;
+    double detail_scroll_ = 0; // first shown line of detail_lines_
+
+    // error/warning/bookmark marks next to the list's scroll bar, one per pixel
+    std::vector<uint8_t> scroll_marks_;
+    const void* marks_of_ = nullptr;
+    size_t marks_rows_ = 0, marks_bookmarks_ = 0;
+    int marks_h_ = 0;
+
+    // time range dragged in the timeline (selects lines by their time)
+    int64_t range_since_ = inspect::kNoTime, range_until_ = inspect::kNoTime;
+    bool timeline_drag_ = false;
+    int timeline_drag_x_ = 0;
 
     // built-in file browser
     struct BrowserEntry {

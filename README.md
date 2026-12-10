@@ -251,6 +251,8 @@ In folder mode, files are named by their path relative to the folder, so `a/app.
    | JSON with numeric levels (pino, bunyan) | `{"level":50,...}` | 60 fatal, 50 error, 40 warn, 30 info, 20 debug, 10 trace |
    | Serilog, MySQL | `[10:15:30 ERR]`, `[Note]` | `ERR` `WRN` `INF` `DBG` `FTL` `VRB` `TRC` `CRT`, `Note` |
    | .NET console | `fail: Microsoft.AspNetCore[1]` | `fail`, `dbug`, `trce` (plus `crit`, `warn`, `info` as above) |
+   | PostgreSQL | `... [1234] LOG:  checkpoint starting` | `LOG` info (the other levels are the usual words) |
+   | IIS (W3C) | `2026-12-07 10:15:30 GET /api - 443 - 10.0.0.1 ... 500 0 0 31` | status in the fourth column from the end (the default field order): 5xx error, 4xx warning, otherwise info |
 
    The letters of glog and logcat take precedence over level words later in the line; the
    other forms only count for lines without a level word.
@@ -283,7 +285,11 @@ FastLog treats a line as the continuation of the entry above it when that line
 - looks like an exception line (`java.io.IOException: ...`) and the entry above is a
   warning or error, or
 - has no timestamp and no level of its own while the entry above has a timestamp, and
-  does not contain error keywords that would make it worse than that entry.
+  does not contain error keywords that would make it worse than that entry,
+- is a PostgreSQL `DETAIL:`, `HINT:`, `STATEMENT:`, `CONTEXT:` or `QUERY:` line, or
+- belongs to a Go panic: `goroutine 1 [running]:`, function lines like `main.main()`,
+  `created by ...` and `exit status 2`, also after the blank lines Go puts between the
+  goroutines (a blank line ends any other entry).
 
 A continuation line gets the level and the timestamp of its entry. With `--errors`, the
 lines of a stack trace below an error line are therefore printed with it, and
@@ -318,8 +324,10 @@ address or a JSON key does not matter:
 Time zones are not converted: a time is taken as written. Lines of one log therefore
 compare correctly, and `--since`/`--until` are in the same clock as the log. Formats
 without a year get the current year. A color code in front of the time is skipped.
-A time without a date (logback's default `10:15:30.123`) is not taken: such lines have no
-timestamp for the timeline and `--since`/`--until`.
+A time without a date at the start of a line (logback's default `10:15:30.123`, also
+`[10:15:30]`) is taken as a time of day: the timeline shows times only, and
+`--since`/`--until` compare such lines by their time of day (`--since 14:30` works as
+expected; the date of a full value is ignored for them).
 
 Values for `--since` and `--until`:
 
@@ -369,6 +377,14 @@ match must contain (from `connection (refused|reset)` that is `connection `), lo
 those with the multi-literal search first, and runs the automaton only on lines that
 contain one. A pattern like `\d+` without any literal runs the automaton on every line.
 
+The matching lines are printed in parallel as well: without context lines (`-A`/`-B`/
+`-C`), batches of matches are read back, highlighted and formatted on up to 8 threads and
+written in their order. With `-o`, the automaton first finds where the leftmost match
+ends and then tries only start positions before that whose first byte can begin a match.
+On the 1.5 GB HDFS log (file in RAM, output to nowhere), `-o -r '\d+\.\d+\.\d+\.\d+:\d+'`
+takes about 2.1 s (ripgrep 14.1: 3.3 s) and printing the lines with
+`(Served|Receiving|Deleting) block` about 0.9 s (ripgrep: 1.1 s).
+
 ### Compressed files
 
 `.gz` files are recognized by their content (not only by the name), decompressed to a
@@ -400,6 +416,8 @@ fastlog -E https://example.com/logs/app.log         a log a web server serves
 fastlog -c -e timeout ftp://alice@files.example.com/logs/app.log
 fastlog -f -W sftp://alice@web1/var/log/nginx/error.log      live
 fastlog -E --merge sftp://web1/var/log/app.log sftp://web2/var/log/app.log
+fastlog -s sftp://web1/var/log/nginx/                every file in a folder
+fastlog -c -e timeout "sftp://web1/var/log/app-*.log"     files matching a pattern
 some-command | fastlog-gui -                        the window, in live mode
 fastlog-gui sftp://alice@web1/var/log/app.log
 ```
@@ -416,6 +434,13 @@ give without SSH login), an FTP account or a web server that serves the log fold
 enough, and nothing is installed on the server. In an `sftp://` URL the path is
 absolute (`sftp://web1/var/log/app.log`); `/~/` starts in the home folder
 (`sftp://web1/~/logs/app.log`).
+
+**Folders and patterns.** With SFTP and FTP, a URL may name a folder (ending in `/`) or
+contain `*` and `?` in the file name (`sftp://web1/var/log/app-*.log`; quote it in the
+shell). FastLog lists the folder on the server and reads every file in it that matches,
+not its subfolders, like a local folder. A web server can't list a folder, so HTTP URLs
+must name a file. In live mode the files found at the start are followed; a file that
+appears later is taken only when the folder is opened again.
 
 The log is copied to a temporary file on this computer, analyzed like a local file and
 deleted when the program ends. With `-f` (or live mode in the window) FastLog looks
@@ -444,7 +469,7 @@ for SFTP (part of Windows 10 and 11 as "OpenSSH Client"; on Linux `openssh-clien
 
 In the window: "From a server..." on the start page, the server button at the top or
 Ctrl+L opens a dialog for the address, user and password. An address without `://`
-is taken as SFTP (`web1/var/log/app.log`). The password is used for that connection
+is taken as SFTP (`web1/var/log/app.log`); folders and patterns work there too. The password is used for that connection
 only and not saved. While the log is copied, the status bar shows how much has
 arrived.
 
@@ -461,15 +486,34 @@ window), logs on other machines with Ctrl+L (see above).
   (the groups described above) and the error keywords with their counts. Clicking any of
   them filters the line list.
 - **Search** with three switches: match case (`Aa`), whole word, and regular expression
-  (`.*`). An invalid regex is reported in the header of the line list. The search combines
-  with the level filter (All lines / Warnings + / Errors). Inputs over 1 MB open with
-  "Warnings +" selected; if there are no warnings, the window switches to all lines.
+  (`.*`). Without `.*` the search field understands a small syntax:
+
+  | Input | Lines that ... |
+  | ----- | -------------- |
+  | `timeout db` | contain all the words |
+  | `"disk full"` | contain the phrase |
+  | `-debug`, `-"health check"` | don't contain it |
+  | `refused \| reset \| timeout` | contain one of them (one such group per search) |
+  | `status>=500`, `user=alice`, `msg~timeout` | have that field (the conditions of `--where`) |
+
+  The parts can be combined (`db -debug status>=500`). The header of the line list shows
+  them as chips; clicking a chip removes it from the search. An invalid regex or a second
+  `|` group is reported there too. The search combines with the level filter (All lines
+  / Warnings + / Errors). Inputs over 1 MB open with "Warnings +" selected; if there are
+  no warnings, the window switches to all lines.
 - **Timeline**: when the errors (red) and warnings (yellow) happened. If the log has
   timestamps, the bars are spread over time with a time axis below; otherwise over the
-  position in the file. Clicking a bar jumps to that place.
+  position in the file. Clicking a bar jumps to that place. Dragging across the bars
+  selects a time range: only lines of that range are shown (with the search and level
+  filter), the rest of the timeline is dimmed, and the range appears as a chip in the
+  header of the line list; clicking the chip shows all times again.
 - **Line list**: virtual, so 2 million matching lines scroll like 20. Search hits are
-  highlighted.
-- **Detail** (bottom): the selected line in full, with the lines around it.
+  highlighted. Marks beside the scroll bar show where in the list the errors (red),
+  warnings (yellow) and bookmarks (blue) are.
+- **Detail** (bottom): the selected line in full and its whole entry (a stack trace below
+  an error line, up to 1,000 lines), with two lines before and three after it; the mouse
+  wheel scrolls it. For JSON and key=value lines the fields are listed on the right
+  (`time`, `level`, `msg`, `status`, ...; nested objects as their text).
 - **Folders**: every text file below the opened folder, the one with the most problems
   first.
 - **Bookmarks**: Ctrl+B or the button in the detail pane marks the selected line. Marked
@@ -509,7 +553,8 @@ Keys:
 | Esc | Clear the search (when the search field has focus), otherwise the selection |
 
 The window also accepts a few options that are mainly used for tests and screenshots:
-`--search TEXT`, `--regex`, `--filter 0|1|2`, `--select N`, `--size WxH`, `--scale PERCENT`,
+`--search TEXT`, `--regex`, `--filter 0|1|2`, `--select N`, `--since TIME`, `--until TIME`
+(a time range as if dragged in the timeline), `--size WxH`, `--scale PERCENT`,
 `--screenshot FILE.png` (draws one frame into a PNG and exits), `--remote-dialog URL` (shows
 the server dialog) and `--threads N`.
 
@@ -740,7 +785,8 @@ src/
 │   │                   groups, timeline
 │   ├── regex.cpp       regex parser, NFA, lazy DFA
 │   ├── timestamp.cpp   timestamp formats, --since/--until values
-│   ├── fields.cpp      --where conditions
+│   ├── fields.cpp      --where conditions, fields of a line for the detail pane
+│   ├── search_syntax.cpp the window's search syntax (words, "phrases", -word, a | b, fields)
 │   ├── textscan.cpp    small text helpers shared by the above
 │   └── line_reader.cpp reads selected lines back (UTF-8 / 8-bit / UTF-16)
 ├── gui/
@@ -777,7 +823,9 @@ covers:
 - the SIMD kernels against the scalar version on random and hand-written input, the regex
   engine against `std::regex`, the gzip reader against files made by gzip at different
   settings, and the `fastlog` binary itself with the options above;
-- level, continuation and timestamp of 113 lines in 26 log formats (JSON, logfmt, syslog,
+- the search syntax of the window (121 checks: words, phrases, exclusions, groups, field
+  conditions and how they are written back when a chip is removed);
+- level, continuation and timestamp of 130 lines in 26 log formats (JSON, logfmt, syslog,
   Apache/nginx, Java, Python, Go, klog, Rails, .NET, Serilog, PHP, PostgreSQL, MySQL,
   logcat, IIS, Docker, systemd, Windows, color codes, ...);
 - 115 damaged inputs (random binary, NUL bytes, broken UTF-8 and UTF-16, a 20 MB line
@@ -797,25 +845,12 @@ covers:
 
 Ideas for the next versions, not promises and in no fixed order:
 
-- **Faster regex output.** Counting with `-r` is already faster than ripgrep on a single
-  large file (FastLog uses all cores for one file). Printing many matching lines, `-o`
-  and colored highlights are slower: the lines are formatted on one thread after the
-  analysis, and `-o` tries every start position. Plan: format the output in the worker
-  threads, find match boundaries in linear time, and pick the rarest literal of a
-  pattern for the prefilter (for `(POST|PUT|DELETE) /api` the three words instead of
-  ` /api`).
-- **AND search in the window.** The search field takes one text or one regex today. Plan:
-  several words are all required (`timeout db`), quotes for a phrase
-  (`"connection refused"`), `-word` to leave lines out, `a | b` for either, and field
-  conditions like `status>=500`, shown as small chips under the field.
-- **Window:** a detail panel for the selected line (fields of JSON and key=value lines,
-  the whole stack trace, context lines), error markers in the scroll bar, the error
-  groups as a side list, and selecting a time range directly in the timeline.
+- **Regex prefilter:** pick the rarest literal of a pattern (for `(POST|PUT|DELETE) /api`
+  the three words instead of ` /api`).
 - **Searching on the other machine.** Logs on other machines are copied today (only
   new lines in live mode). For very large remote logs: run FastLog on the remote
   machine over SSH and transfer only the matching lines, later possibly a small
-  read-only agent (`fastlog serve`) for the window. Also: folders and wildcards in
-  `sftp://` URLs.
+  read-only agent (`fastlog serve`) for the window.
 - **A new, signed Windows installer**, so that Windows SmartScreen no longer warns
   about it.
 - More log formats (see below).
@@ -825,15 +860,13 @@ Ideas for the next versions, not promises and in no fixed order:
 - **SmartScreen warning on Windows.** The installer and the `.exe` files are not
   code-signed yet, so Windows SmartScreen may warn when they are started for the first
   time ("More info" → "Run anyway").
-- **Regex output is slower than ripgrep** when very many lines match, with `-o` and with
-  colored highlights (see "What's planned"). Counting (`-c`) and lines with few matches
-  are not affected.
 - **`--follow` and copytruncate rotation:** lines written between the last read and the
   truncation can be missed (up to about 0.25 s of log). This is inherent to copytruncate;
   rotation by renaming loses nothing.
-- **Formats not recognized yet:** Go panic traces that follow a blank line, logback times
-  without a date, the IIS status column via `#Fields`, and the PostgreSQL levels `LOG`
-  and `DETAIL`.
+- **IIS logs** with a field order other than the default (`#Fields` changed) get their
+  level from keywords only; the `#Fields` line is not read.
+- **Times without a date** (logback) can't tell days apart: in a log over several days,
+  the timeline and `--since`/`--until` only see the time of day.
 - **Regex limits:** no backreferences or lookaround, and case-insensitive matching folds
   ASCII letters only.
 - **Logs on other machines** are copied in full the first time, which takes as long as

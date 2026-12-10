@@ -7,6 +7,8 @@
 //   07/Dec/2026:10:15:30 +0100 (Apache/nginx)   Dec  7 10:15:30 (syslog)
 //   07.12.2026 10:15:30        081109 203615 (yyMMdd HHmmss, HDFS)
 //   I1207 10:15:30.123456 (glog)   1765102530 / 1765102530123 (Unix time)
+//   10:15:30.123 at the very start (logback): a time of day without a date,
+//   kept as that time on 1970-01-01 (see is_time_of_day)
 //
 // Times are kept as written: an offset or "Z" is not applied, so lines from
 // one log compare correctly and --since/--until take the same clock as the
@@ -21,6 +23,13 @@
 namespace fastlog::inspect {
 
 constexpr int64_t kNoTime = INT64_MIN;
+constexpr int64_t kMsPerDay = 86400000;
+
+// A time from a log that writes only the time of day (on day 0).
+constexpr bool is_time_of_day(int64_t t) noexcept { return t >= 0 && t < kMsPerDay; }
+
+// --since/--until for such a time: compared by time of day.
+constexpr int64_t time_of_day(int64_t t) noexcept { return t == kNoTime ? t : ((t % kMsPerDay) + kMsPerDay) % kMsPerDay; }
 
 // Timestamp near the start of the line, or kNoTime.
 int64_t parse_line_time(const char* p, size_t n, int default_year) noexcept;
