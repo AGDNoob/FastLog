@@ -173,7 +173,7 @@ bool Ui::text_field(Id id, const Rect& r, TextField& f, const std::string& place
                         const size_t nl = s.find_first_of("\r\n");
                         if (nl != std::string::npos) s.resize(nl);
                         insert(s);
-                    } else if (ctrl && e.key == static_cast<Key>('C') && set_clipboard) {
+                    } else if (ctrl && e.key == static_cast<Key>('C') && set_clipboard && !f.secret) {
                         set_clipboard(f.text);
                     } else {
                         used = false;
@@ -195,18 +195,31 @@ bool Ui::text_field(Id id, const Rect& r, TextField& f, const std::string& place
     const Rect tr{x, r.y, r.right() - x - sc(8), r.h};
     c->push_clip(tr);
     const Font& fnt = sans();
-    if (f.text.empty()) {
+    TextField masked;
+    const TextField& shown = f.secret ? masked : f;
+    if (f.secret) { // one dot per character
+        size_t chars = 0, before = 0;
+        for (size_t i = 0; i < f.text.size(); ++i) {
+            if ((static_cast<unsigned char>(f.text[i]) & 0xC0) == 0x80) continue;
+            ++chars;
+            if (i < f.cursor) ++before;
+        }
+        for (size_t i = 0; i < chars; ++i) masked.text += "\xE2\x80\xA2";
+        masked.cursor = before * 3;
+        masked.select_all = f.select_all;
+    }
+    if (shown.text.empty()) {
         c->text_in(fnt, tr, placeholder, t.faint);
         if (focused) c->fill_rect({x, r.y + sc(7), std::max(1, sc(1.5f)), r.h - sc(14)}, t.accent);
     } else {
         const int baseline = r.y + (r.h - (fnt.ascent() + fnt.descent())) / 2 + fnt.ascent();
-        const int cx_text = fnt.width(std::string_view(f.text).substr(0, f.cursor));
+        const int cx_text = fnt.width(std::string_view(shown.text).substr(0, shown.cursor));
         const int shift = std::max(0, cx_text - (tr.w - sc(4))); // keep the cursor visible
-        if (f.select_all && focused) {
-            c->fill_rect({x - shift, r.y + sc(6), fnt.width(f.text), r.h - sc(12)}, t.selection);
+        if (shown.select_all && focused) {
+            c->fill_rect({x - shift, r.y + sc(6), fnt.width(shown.text), r.h - sc(12)}, t.selection);
         }
-        c->text(fnt, x - shift, baseline, f.text, t.text);
-        if (focused && !f.select_all) c->fill_rect({x - shift + cx_text, r.y + sc(7), std::max(1, sc(1.5f)), r.h - sc(14)}, t.accent);
+        c->text(fnt, x - shift, baseline, shown.text, t.text);
+        if (focused && !shown.select_all) c->fill_rect({x - shift + cx_text, r.y + sc(7), std::max(1, sc(1.5f)), r.h - sc(14)}, t.accent);
     }
     c->pop_clip();
     return submitted;
@@ -357,6 +370,18 @@ void bookmark(Canvas& c, const Rect& r, Color col) {
 }
 
 // Dot with two waves: "live".
+void server(Canvas& c, const Rect& r, Color col) {
+    const float s = r.w / 16.0f;
+    for (int k = 0; k < 2; ++k) { // two stacked units, each with a status light
+        const float y = r.y + (2 + k * 6.5f) * s;
+        c.stroke_round_rect({static_cast<int>(r.x + 2 * s), static_cast<int>(y), static_cast<int>(12 * s),
+                             static_cast<int>(5 * s)},
+                            1.2f * s, 1.3f * s, col);
+        c.fill_circle(r.x + 5 * s, y + 2.5f * s, 0.9f * s, col);
+        c.line(r.x + 8 * s, y + 2.5f * s, r.x + 11.5f * s, y + 2.5f * s, 1.1f * s, col);
+    }
+}
+
 void live(Canvas& c, const Rect& r, Color col) {
     const float s = r.w / 16.0f;
     c.fill_circle(r.x + 8 * s, r.y + 8 * s, 2 * s, col);

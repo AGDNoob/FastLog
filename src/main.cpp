@@ -5,6 +5,7 @@
 #include "cli/glob.hpp"
 #include "cli/report.hpp"
 #include "inspect/inspector.hpp"
+#include "io/source.hpp"
 #include "platform/platform.hpp"
 #include "pool.hpp"
 
@@ -79,8 +80,12 @@ void print_usage(std::ostream& os) {
        << "Usage:\n"
        << "  fastlog [options] <path>...\n\n"
        << "  Paths are files or folders (searched recursively for text files, .gz\n"
-       << "  included). Without options, FastLog prints statistics and the number of\n"
-       << "  errors and warnings for each file.\n\n"
+       << "  included), - for standard input (also used when no path is given and\n"
+       << "  input is piped in), or files on other machines:\n"
+       << "    https://server/logs/app.log    ftp://user@server/logs/app.log\n"
+       << "    sftp://user@server/var/log/app.log   (needs only SFTP, no shell)\n"
+       << "  Without options, FastLog prints statistics and the number of errors and\n"
+       << "  warnings for each file.\n\n"
        << "Selecting lines (several criteria: a line must meet all of them):\n"
        << "  -e, --search TEXT    Lines containing TEXT (repeat: any of them)\n"
        << "  -r, --regex RE       Lines matching the regular expression RE (repeat: any)\n"
@@ -122,6 +127,12 @@ void print_usage(std::ostream& os) {
        << "  -f, --follow         Print the last selected lines, then new ones as they are\n"
        << "                       written (Ctrl+C to stop). Without a filter: every line.\n"
        << "      --tail N         How many lines to print first (default 10)\n\n"
+       << "Files on other machines (http, https, ftp, ftps, sftp):\n"
+       << "      --user NAME      User name (instead of user@ in the URL)\n"
+       << "      --interval SECS  With -f: how often to look for new lines (default 2)\n"
+       << "  A password is asked for when needed (or taken from FASTLOG_PASSWORD; FTP and\n"
+       << "  HTTP also read ~/.netrc, SFTP uses your SSH keys). Only new bytes are\n"
+       << "  transferred when following. Uses curl and the OpenSSH sftp client.\n\n"
        << "Files:\n"
        << "      --glob PATTERN   Only files in folders whose name matches PATTERN (* ? [a-z]\n"
        << "                       **); !PATTERN leaves them out. Repeatable.\n"
@@ -229,6 +240,8 @@ int main(int argc, char* argv[]) {
     platform::init_console();
 
     std::vector<std::string> args = platform::utf8_args(argc, argv);
+    // Started by ssh to answer a password prompt (see io/source.hpp).
+    if (io::askpass_requested()) return io::askpass_main(args, true);
     // Expand bundled short flags.
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -257,7 +270,9 @@ int main(int argc, char* argv[]) {
     enum class ColorWhen { Auto, Always, Never } color_when = ColorWhen::Auto;
     unsigned requested_threads = 0; // 0 = hardware_concurrency()
     uint64_t max_count = UINT64_MAX, top = 10, before = 0, after = 0, tail = 10;
-    std::string since_text, until_text, baseline_in, baseline_out;
+    std::string since_text, until_text, baseline_in, baseline_out, remote_user;
+    uint64_t interval = 2; // seconds between looks at a remote file (-f)
+    bool implicit_stdin = false;
     GlobFilter globs;
     inspect::Options qopt;
     std::vector<std::string> paths;
@@ -372,6 +387,12 @@ int main(int argc, char* argv[]) {
             follow = true;
         } else if (is_opt(a, "--tail", "--tail")) {
             if (!value_of(i, "--tail", v) || !parse_count(v, tail)) return fail("--tail expects a number");
+        } else if (is_opt(a, "--user", "--user")) {
+            if (!value_of(i, "--user", remote_user) || remote_user.empty()) return fail("--user expects a name");
+        } else if (is_opt(a, "--interval", "--interval")) {
+            if (!value_of(i, "--interval", v) || !parse_count(v, interval) || interval == 0 || interval > 3600) {
+                return fail("--interval expects seconds (1 to 3600)");
+            }
         } else if (is_opt(a, "--glob", "--glob")) {
             if (!value_of(i, "--glob", v) || v.empty() || v == "!") return fail("--glob expects a pattern");
             if (v[0] == '!') globs.exclude.push_back(v.substr(1));
@@ -400,8 +421,14 @@ int main(int argc, char* argv[]) {
     }
 
     if (paths.empty()) {
-        print_usage(std::cerr);
-        return 1;
+        // `command | fastlog -E` reads the piped input.
+        if (!platform::stdin_is_terminal()) {
+            paths.push_back("-");
+            implicit_stdin = true;
+        } else {
+            print_usage(std::cerr);
+            return 1;
+        }
     }
 
     // ---- Time range
@@ -490,6 +517,7 @@ int main(int argc, char* argv[]) {
 
     const auto t0 = std::chrono::steady_clock::now();
     bool any_failed = false;
+    std::vector<std::shared_ptr<io::Source>> sources; // copies in temporary files; removed at the end
     cli::Out out(stdout);
 
     try {
@@ -500,6 +528,56 @@ int main(int argc, char* argv[]) {
         std::vector<InputEntry> entries;
         bool any_directory = false;
         for (const std::string& p : paths) {
+            if (io::is_source(p)) {
+                // Standard input or a file on another machine: copied to a
+                // temporary file first (with -f: kept up to date).
+                std::string err;
+                auto src = io::Source::open(p, err);
+                if (!src) {
+                    std::cerr << "Error: " << err << "\n";
+                    any_failed = true;
+                    continue;
+                }
+                if (!remote_user.empty() && src->kind() != io::Source::Kind::Stdin) src->set_user(remote_user);
+                if (src->kind() != io::Source::Kind::Stdin && !src->user().empty() && src->lacks_password()) {
+                    const char* env_pw = std::getenv("FASTLOG_PASSWORD");
+                    std::string pw;
+                    if (env_pw && *env_pw) {
+                        src->set_password(env_pw);
+                    } else if (src->kind() == io::Source::Kind::Curl) {
+                        // SFTP asks itself when it needs one (keys may do).
+                        if (platform::read_password("Password for " + src->user() + "@" + src->host() + ": ", pw)) {
+                            src->set_password(pw);
+                        }
+                    }
+                }
+                platform::catch_interrupt(); // Ctrl+C: stop the transfer, remove the temporary file
+                const bool show = platform::stderr_is_terminal() && src->kind() != io::Source::Kind::Stdin;
+                const auto t_start = std::chrono::steady_clock::now();
+                bool shown = false;
+                auto progress = [&](uint64_t n) {
+                    if (!show || std::chrono::steady_clock::now() - t_start < std::chrono::seconds(1)) return;
+                    std::fprintf(stderr, "\r%s: %s received   ", src->name().c_str(), cli::format_bytes(n).c_str());
+                    shown = true;
+                };
+                // Following standard input: whatever comes in the first moment
+                // counts as already there (for --tail), the rest as new.
+                const bool ok = src->fetch(err, progress, follow && src->kind() == io::Source::Kind::Stdin ? 300 : 0);
+                if (shown) std::fprintf(stderr, "\r%60s\r", "");
+                if (platform::interrupted()) return 130;
+                if (!ok) {
+                    std::cerr << "Error: " << err << "\n";
+                    any_failed = true;
+                    continue;
+                }
+                if (implicit_stdin && src->size() == 0 && src->ended()) {
+                    print_usage(std::cerr); // nothing was piped in
+                    return 1;
+                }
+                entries.push_back({src->local_path(), src->size(), multi ? src->display() : src->name()});
+                sources.push_back(std::move(src));
+                continue;
+            }
             const std::filesystem::path path = std::filesystem::u8path(p);
             std::error_code ec;
             const auto st = std::filesystem::status(path, ec);
@@ -559,7 +637,25 @@ int main(int argc, char* argv[]) {
                 }
             }
             out.flush();
-            return cli::follow(entries, query, cfg, tail);
+            // Remote files: fetch new bytes every `interval` seconds in the
+            // background; standard input: copy it as it comes.
+            for (auto& s : sources) s->start_live(static_cast<unsigned>(interval * 1000));
+            platform::catch_interrupt();
+            std::vector<std::string> shown_errors(sources.size());
+            auto tick = [&] {
+                for (size_t k = 0; k < sources.size(); ++k) {
+                    const std::string e = sources[k]->last_error();
+                    if (e != shown_errors[k]) {
+                        if (!e.empty()) std::fprintf(stderr, "%s: %s; still trying\n", sources[k]->name().c_str(), e.c_str());
+                        else std::fprintf(stderr, "%s: reachable again\n", sources[k]->name().c_str());
+                        shown_errors[k] = e;
+                    }
+                }
+                // Only standard input can end: then there is nothing more to wait for.
+                return entries.size() == 1 && sources.size() == 1 &&
+                       sources[0]->kind() == io::Source::Kind::Stdin && sources[0]->ended();
+            };
+            return cli::follow(entries, query, cfg, tail, tick);
         }
 
         auto report_error = [&](const FileStats& s) {

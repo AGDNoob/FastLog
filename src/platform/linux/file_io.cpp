@@ -93,6 +93,26 @@ std::filesystem::path InputFile::current_path() const {
     return std::filesystem::path("/proc/self/fd") / std::to_string(native_);
 }
 
+bool create_sparse_file(const std::filesystem::path& path, uint64_t size) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const bool ok = ::ftruncate(fd, static_cast<off_t>(size)) == 0;
+    ::close(fd);
+    return ok;
+}
+
+bool OutputFile::append(const std::filesystem::path& path) {
+    close();
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        error_ = static_cast<unsigned long>(errno);
+        return false;
+    }
+    native_ = fd;
+    error_ = 0;
+    return true;
+}
+
 bool OutputFile::create(const std::filesystem::path& path) {
     close();
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);

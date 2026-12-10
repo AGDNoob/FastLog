@@ -4,7 +4,8 @@ FastLog reads log files of any size and tells you what is in them: how many erro
 warnings, which problems come up most often, when they happened, and which lines match
 what you are looking for. It comes as a command line program (`fastlog`) and as a window
 (`fastlog-gui`), for Windows and Linux. Both are single small binaries without runtime
-dependencies.
+dependencies. Besides local files they read piped input and logs on other machines
+(HTTP, FTP, SFTP), also live.
 
 On the test machine below, a 1.47 GB log that is already in RAM is analyzed in about
 0.2 seconds. A log that has to come from the SSD first takes as long as the SSD needs to
@@ -25,6 +26,7 @@ $ fastlog --errors server.log
 - [The programs](#the-programs)
 - [Installation](#installation)
 - [Command line](#command-line)
+- [Piped input and logs on other machines](#piped-input-and-logs-on-other-machines)
 - [The window](#the-window)
 - [Checking for updates](#checking-for-updates)
 - [Performance and test hardware](#performance-and-test-hardware)
@@ -86,7 +88,8 @@ fastlog [options] <path>...
 ```
 
 Paths can be files or folders. Folders are searched recursively for text files; `.gz`
-files are included. Without options FastLog prints statistics and the number of errors
+files are included. A path can also be `-` (standard input) or the URL of a log on
+another machine (see "Piped input and logs on other machines"). Without options FastLog prints statistics and the number of errors
 and warnings for each file.
 
 ### Examples
@@ -111,6 +114,8 @@ fastlog -E --merge a.log b.log c.log        errors of all three files, in time o
 fastlog -E app.log.3.gz                     compressed logs are read directly
 fastlog --glob "*.log" --glob "!debug*" logs/      only some files of a folder
 fastlog -f -E app.log                       follow: print new errors as they are written
+journalctl -u nginx | fastlog -E            piped input
+fastlog -f -W sftp://alice@web1/var/log/app.log    a log on another machine, live
 fastlog --json -E server.log                for scripts
 fastlog --save-baseline known.txt yesterday.log    remember today's kinds of problems
 fastlog --baseline known.txt today.log      ... and mark the ones that are new
@@ -179,9 +184,15 @@ FastLog checks the files four times a second and keeps them open. Log rotation:
 
 Both are reported on stderr. In a 5 minute test with 5,000 lines a second and a
 rotation every 50 seconds, memory stayed at 24 MB and the CPU time was under 1 s.
-`--follow` cannot be
-combined with `-c`, `-l`, `--summary`, `--json` or `--merge`, and does not take `.gz`
+`--follow` cannot be combined with `-c`, `-l`, `--summary`, `--json` or `--merge`, and does not take `.gz`
 files.
+
+**Logs on other machines.**
+
+| Option | Meaning |
+| ------ | ------- |
+| `--user NAME` | User name for the server (instead of `user@` in the URL). |
+| `--interval SECS` | With `-f`: how often to look for new lines on the server (default 2, 1 to 3600). |
 
 **Files.**
 
@@ -376,14 +387,75 @@ lines (`matches` with `line`, `text` and, if the line has one, `time`), the leve
 the groups (with `"new": true/false` when a baseline is used) and the timeline. Strings
 are valid UTF-8; 8-bit text is converted from Windows-1252.
 
+## Piped input and logs on other machines
+
+Both programs read more than local files:
+
+```text
+journalctl -u nginx --since today | fastlog -E      piped input (no path given)
+kubectl logs my-pod | fastlog -s                    report of a container's log
+docker logs -f app 2>&1 | fastlog -f -W             live, as the lines arrive
+fastlog -E - < app.log                              "-" is standard input
+fastlog -E https://example.com/logs/app.log         a log a web server serves
+fastlog -c -e timeout ftp://alice@files.example.com/logs/app.log
+fastlog -f -W sftp://alice@web1/var/log/nginx/error.log      live
+fastlog -E --merge sftp://web1/var/log/app.log sftp://web2/var/log/app.log
+some-command | fastlog-gui -                        the window, in live mode
+fastlog-gui sftp://alice@web1/var/log/app.log
+```
+
+**Piped input.** Without a path, `fastlog` reads standard input when something is
+piped in (with nothing piped in it prints the help). `-` names standard input
+explicitly. With `-f` the lines are printed as they arrive, until the input ends or
+Ctrl+C. The input is kept in a temporary file, so the report, `--merge` and the line
+numbers work as with a file.
+
+**Logs on other machines.** Supported are `http://`, `https://`, `ftp://`, `ftps://`
+and `sftp://` URLs. No shell access is needed: SFTP access (which many hosting plans
+give without SSH login), an FTP account or a web server that serves the log folder is
+enough, and nothing is installed on the server. In an `sftp://` URL the path is
+absolute (`sftp://web1/var/log/app.log`); `/~/` starts in the home folder
+(`sftp://web1/~/logs/app.log`).
+
+The log is copied to a temporary file on this computer, analyzed like a local file and
+deleted when the program ends. With `-f` (or live mode in the window) FastLog looks
+for new lines every 2 seconds and transfers only those: an HTTP range request, an FTP
+resume or an SFTP `reget`. The last 4 KB it already has are fetched again with them
+and must still match; if they don't, or the file got shorter, the file was rotated or
+replaced and is copied again from the start (reported like a local rotation). If the
+server can't be reached for a while, FastLog says so once, keeps trying, and says when
+it is reachable again.
+
+Logins:
+
+- The user name comes from the URL (`sftp://alice@web1/...`) or `--user`.
+- A password is asked for on the terminal when the server wants one, or taken from the
+  environment variable `FASTLOG_PASSWORD` (for scripts). `user:password@` in the URL
+  also works, but is then visible in the shell history and the process list.
+- HTTP and FTP also read `~/.netrc` (on Windows `.netrc` or `_netrc` in your user folder).
+- SFTP uses your SSH setup: keys, ssh-agent and the host names in `~/.ssh/config`. If a
+  password is needed, FastLog hands it to ssh itself (as an `SSH_ASKPASS` program), so
+  it never appears on a command line. The server's host key is stored on the first
+  connection; a changed host key is an error.
+
+The transfer is done by programs that come with the system: `curl` for HTTP and FTP
+(part of Windows 10 and 11; on Linux the `curl` package) and the OpenSSH `sftp` client
+for SFTP (part of Windows 10 and 11 as "OpenSSH Client"; on Linux `openssh-client`).
+
+In the window: "From a server..." on the start page, the server button at the top or
+Ctrl+L opens a dialog for the address, user and password. An address without `://`
+is taken as SFTP (`web1/var/log/app.log`). The password is used for that connection
+only and not saved. While the log is copied, the status bar shows how much has
+arrived.
+
 ## The window
 
 ```text
-fastlog-gui [files or folders]
+fastlog-gui [files, folders, URLs or -]
 ```
 
 Files and folders can also be opened later (Ctrl+O, Ctrl+D, or by dropping them on the
-window).
+window), logs on other machines with Ctrl+L (see above).
 
 - **Overview** (left): errors and warnings, lines per level, the most frequent problems
   (the groups described above) and the error keywords with their counts. Clicking any of
@@ -426,6 +498,7 @@ Keys:
 | --- | ------ |
 | Ctrl+O | Open file |
 | Ctrl+D or Ctrl+Shift+O | Open folder |
+| Ctrl+L | Open a log from a server |
 | Ctrl+F | Search |
 | F5 | Analyze again |
 | Up / Down / PgUp / PgDn / Home / End | Move the selection |
@@ -437,7 +510,8 @@ Keys:
 
 The window also accepts a few options that are mainly used for tests and screenshots:
 `--search TEXT`, `--regex`, `--filter 0|1|2`, `--select N`, `--size WxH`, `--scale PERCENT`,
-`--screenshot FILE.png` (draws one frame into a PNG and exits) and `--threads N`.
+`--screenshot FILE.png` (draws one frame into a PNG and exits), `--remote-dialog URL` (shows
+the server dialog) and `--threads N`.
 
 How it is built: a software renderer draws every frame into a pixel buffer (anti-aliased
 shapes, glyph atlases of DejaVu Sans and DejaVu Sans Mono that are generated by
@@ -657,6 +731,7 @@ src/
 │   └── glob.hpp        --glob patterns
 ├── io/
 │   ├── gzip.cpp        inflate (RFC 1951/1952), multi-member files, CRC check
+│   ├── source.cpp      standard input and logs on other machines (curl, sftp)
 │   └── temp_files.cpp  temporary files for decompressed logs
 ├── inspect/
 │   ├── levels.hpp      level words, error and warning keywords
@@ -675,7 +750,8 @@ src/
 │   ├── app.cpp         the FastLog window
 │   └── main_gui.cpp    entry point, event loop
 ├── platform/
-│   ├── platform.hpp    OS interface: file reads, folder listing, console, update check
+│   ├── platform.hpp    OS interface: file reads, folder listing, console, processes,
+│   │                   update check
 │   ├── windows/        ReadFile, FindFirstFileExW, WinINet, Win32 window
 │   └── linux/          pread, readdir, curl, X11 window (protocol, no libX11)
 └── kernel/
@@ -710,7 +786,12 @@ covers:
   threads and opened, filtered and drawn in the window;
 - the live mode of the window: a log grows in many ways (partial lines, stack traces
   across writes, CRLF split between writes, a big write, UTF-16, rotation, replacement,
-  folders); after every step what is shown must equal a fresh analysis.
+  folders); after every step what is shown must equal a fresh analysis;
+- piped input and logs on other machines, against local HTTP, FTP and SFTP test
+  servers: the counts must equal those of the local file, and with `-f` and in the
+  window's live mode a log that grows, is rotated and is replaced by a longer one must
+  come out line for line, each line once; plus wrong passwords, missing files and
+  Ctrl+C (no temporary files may be left).
 
 ## What's planned
 
@@ -730,10 +811,11 @@ Ideas for the next versions, not promises and in no fixed order:
 - **Window:** a detail panel for the selected line (fields of JSON and key=value lines,
   the whole stack trace, context lines), error markers in the scroll bar, the error
   groups as a side list, and selecting a time range directly in the timeline.
-- **Several machines.** Search logs on other machines over SSH
-  (`fastlog -E server1:/var/log/app server2:/var/log/app --merge`): FastLog runs on the
-  remote machine and only the matching lines come back. Later possibly a small read-only
-  agent (`fastlog serve`) for the window.
+- **Searching on the other machine.** Logs on other machines are copied today (only
+  new lines in live mode). For very large remote logs: run FastLog on the remote
+  machine over SSH and transfer only the matching lines, later possibly a small
+  read-only agent (`fastlog serve`) for the window. Also: folders and wildcards in
+  `sftp://` URLs.
 - **A new, signed Windows installer**, so that Windows SmartScreen no longer warns
   about it.
 - More log formats (see below).
@@ -754,6 +836,11 @@ Ideas for the next versions, not promises and in no fixed order:
   and `DETAIL`.
 - **Regex limits:** no backreferences or lookaround, and case-insensitive matching folds
   ASCII letters only.
+- **Logs on other machines** are copied in full the first time, which takes as long as
+  the connection needs (a 1 GB log over 100 Mbit/s: about 90 s). A file that is
+  rewritten in place with the same last 4 KB is not noticed as replaced.
+- **SFTP passwords in the window on Linux** need OpenSSH 8.4 or newer (for
+  `SSH_ASKPASS_REQUIRE`); with older versions use an SSH key.
 - **Platforms:** no macOS build. On Linux the window needs X11 or XWayland.
 
 ## Requirements

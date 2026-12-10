@@ -10,9 +10,11 @@
 // The rest of the code base (kernels, analyzer, thread pool, CLI) is
 // shared and contains no OS-specific code.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,6 +82,7 @@ public:
     OutputFile& operator=(const OutputFile&) = delete;
 
     bool create(const std::filesystem::path& path); // creates or truncates
+    bool append(const std::filesystem::path& path); // opens for writing at the end (creates it if needed)
     bool write(const char* p, size_t n) noexcept;
     bool close() noexcept; // false if a write failed
     std::string describe_error() const;
@@ -88,6 +91,10 @@ private:
     intptr_t native_ = -1;
     unsigned long error_ = 0;
 };
+
+// Creates (or truncates) a file of `size` bytes that takes no space on disk
+// (a sparse file of zeros).
+bool create_sparse_file(const std::filesystem::path& path, uint64_t size);
 
 // A new, unique file name in the system's temp directory ("fastlog-...").
 std::filesystem::path make_temp_path(const std::string& suffix);
@@ -120,6 +127,46 @@ std::vector<std::string> utf8_args(int argc, char* argv[]);
 // false + a reason (no connection, no release yet, rate limit, ...) if it
 // can't be found out. Gives up after about 10 seconds.
 bool fetch_latest_version(const char* github_repo, std::string& version, std::string& error);
+
+// ---- Other programs, standard input, the terminal (process.cpp) ----------
+
+struct ProcessSpec {
+    std::vector<std::string> args; // args[0]: the program, a full path (see find_program)
+    std::vector<std::pair<std::string, std::string>> env; // set in its environment, besides ours
+    std::string input; // written to its standard input, which is then closed
+};
+
+// Runs a program and waits until it ends. Its standard output is handed to
+// `on_output` piece by piece (on this thread); if that returns false, or
+// `cancel` becomes true, the program is stopped. `errors` gets the end of
+// its error output. Returns its exit code; -1 if it couldn't be started
+// (`errors` says why) or was stopped. The program gets no console window.
+int run_process(const ProcessSpec& spec, const std::function<bool(const char*, size_t)>& on_output,
+                std::string& errors, const std::atomic<bool>* cancel = nullptr);
+
+// Full path of a program by name ("curl", "sftp"). Windows looks in
+// System32 and System32\OpenSSH first (both come with Windows 10 and 11),
+// then in PATH; Linux searches PATH. Empty if it isn't installed.
+std::filesystem::path find_program(const std::string& name);
+
+// Path of the running program.
+std::filesystem::path self_path();
+
+bool stdin_is_terminal();
+bool stderr_is_terminal();
+// Reads standard input (binary). 0 at its end or on an error.
+size_t read_stdin(char* buf, size_t n);
+// Asks for a password on the terminal without showing it, also when
+// standard input and output are redirected. false if there is no terminal.
+bool read_password(const std::string& prompt, std::string& password);
+// Writes to standard output directly (also works in the window program).
+void write_stdout(const std::string& s);
+
+// After catch_interrupt(), Ctrl+C (and SIGTERM) only sets a flag that
+// interrupted() returns, so the program can end normally (and remove its
+// temporary files).
+void catch_interrupt();
+bool interrupted();
 
 } // namespace platform
 

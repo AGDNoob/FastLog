@@ -5,6 +5,7 @@
 // browser for systems without a native open dialog.
 
 #include "../inspect/inspector.hpp"
+#include "../io/source.hpp"
 #include "../inspect/line_reader.hpp"
 #include "../stats.hpp"
 #include "ui.hpp"
@@ -32,8 +33,12 @@ public:
     ~App();
 
     void attach(Window* w) { win_ = w; }
-    // Opens files/folders (analysis runs in the background).
+    // Opens files/folders (analysis runs in the background). Also "-"
+    // (standard input) and URLs (http, https, ftp, ftps, sftp), see
+    // io/source.hpp.
     void open(const std::vector<std::string>& paths);
+    // The "Open from a server" dialog, filled in with `url`.
+    void show_remote_dialog(const std::string& url = "");
 
     // Handles `in` and draws one frame. Returns true if the app changed
     // state and should be drawn again right away.
@@ -97,6 +102,7 @@ private:
     };
     struct Job {
         std::vector<std::string> paths;
+        std::vector<std::shared_ptr<io::Source>> sources; // per path: a copied (remote) file, or null
         inspect::Options options;
         bool complete_lines = false;
         bool append = false;
@@ -117,6 +123,9 @@ private:
     void draw_detail(const Rect& r);
     void draw_status(const Rect& r);
     void draw_browser();
+    void draw_remote();
+    void open_remote(); // the dialog's Open button
+    std::shared_ptr<io::Source> source_of(const std::string& path) const;
     void handle_keys();
 
     const FileStats* current_file() const;
@@ -176,6 +185,19 @@ private:
     // Hits of the shown results' search, for highlighting.
     std::unique_ptr<inspect::Query> hl_query_;
     std::unique_ptr<inspect::Highlighter> hl_;
+
+    // Standard input and remote files, by the path shown for them (a URL
+    // without the password, or "stdin"). They are copied to temporary
+    // files; in live mode the copies are kept up to date.
+    std::map<std::string, std::shared_ptr<io::Source>> sources_;
+    std::map<std::string, std::string> source_errors_; // last error shown per source
+    std::string downloading_;                // name of the file being copied (worker), under mu_
+    std::atomic<uint64_t> download_bytes_{0};
+
+    // "Open from a server" dialog
+    bool remote_open_ = false;
+    TextField remote_url_, remote_user_, remote_pass_;
+    std::string remote_error_;
 
     // Live mode: analyze again when the files change.
     bool live_ = false;

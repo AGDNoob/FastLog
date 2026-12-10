@@ -12,6 +12,7 @@
 //   --threads N
 
 #include "app.hpp"
+#include "../io/source.hpp"
 #include "canvas.hpp"
 #include "window.hpp"
 
@@ -85,7 +86,7 @@ bool parse_int(const char* s, int& out) {
 
 struct Args {
     std::vector<std::string> paths;
-    std::string screenshot, write_icon, search, browser;
+    std::string screenshot, write_icon, search, browser, remote;
     int width = 1440, height = 900, scale = 100, filter = -1, threads = 0;
     long long select = -1;
     bool regex = false, bookmark = false, export_lines = false;
@@ -153,6 +154,10 @@ bool parse_args(const std::vector<std::string>& argv, Args& a, std::string& err)
                 return false;
             }
             a.select = n;
+        } else if (s == "--remote-dialog") {
+            const char* v = value("--remote-dialog");
+            if (!v) return false;
+            a.remote = v; // screenshots: show the "Open from a server" dialog
         } else if (s == "--browser") {
             const char* v = value("--browser");
             if (!v) return false;
@@ -194,6 +199,7 @@ int run_screenshot(const Args& a) {
     if (a.select >= 0 && a.bookmark) app.bookmark_selected();
     if (a.export_lines) std::printf("%s\n", app.export_shown().c_str());
     if (!a.browser.empty()) app.show_browser(a.browser);
+    if (!a.remote.empty()) app.show_remote_dialog(a.remote == "-" ? "" : a.remote);
     app.frame(canvas, in, a.scale);
     app.frame(canvas, in, a.scale);
     if (!canvas.save_png(a.screenshot)) {
@@ -338,6 +344,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         args.push_back(std::move(s));
     }
     LocalFree(wargv);
+    // Started by ssh to answer a password prompt (see io/source.hpp): before
+    // anything touches standard output.
+    if (fastlog::io::askpass_requested()) return fastlog::io::askpass_main(std::vector<std::string>(args.begin() + 1, args.end()), false);
     // Started from a console with --screenshot etc.: let printf reach it.
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         std::freopen("CONOUT$", "w", stdout);
@@ -347,6 +356,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 }
 #else
 int main(int argc, char** argv) {
+    if (fastlog::io::askpass_requested()) return fastlog::io::askpass_main(std::vector<std::string>(argv + 1, argv + argc), false);
     return run(std::vector<std::string>(argv, argv + argc));
 }
 #endif

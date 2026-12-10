@@ -65,9 +65,11 @@ add_library(fastlog_core STATIC
     src/inspect/textscan.cpp
     src/io/gzip.cpp
     src/io/temp_files.cpp
+    src/io/source.cpp
     ${FASTLOG_PLATFORM_DIR}/file_io.cpp
     ${FASTLOG_PLATFORM_DIR}/dir_scan.cpp
     ${FASTLOG_PLATFORM_DIR}/system.cpp
+    ${FASTLOG_PLATFORM_DIR}/process.cpp
 )
 target_include_directories(fastlog_core PUBLIC src)
 target_link_libraries(fastlog_core PUBLIC Threads::Threads)

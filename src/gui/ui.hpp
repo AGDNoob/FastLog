@@ -68,6 +68,7 @@ struct TextField {
     std::string text;
     size_t cursor = 0; // byte offset
     bool select_all = false; // next typed text replaces everything
+    bool secret = false;     // a password: shown as dots, not copied
 };
 
 using Id = uint64_t;
@@ -132,6 +133,7 @@ void up(Canvas& c, const Rect& r, Color col);
 void save(Canvas& c, const Rect& r, Color col);
 void bookmark(Canvas& c, const Rect& r, Color col);
 void live(Canvas& c, const Rect& r, Color col);
+void server(Canvas& c, const Rect& r, Color col);
 void warning(Canvas& c, const Rect& r, Color col);
 void error(Canvas& c, const Rect& r, Color col);
 void spinner(Canvas& c, const Rect& r, Color col, double t);

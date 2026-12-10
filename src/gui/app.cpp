@@ -21,6 +21,7 @@ namespace {
 
 // Matches kept per file in the GUI: 32 bytes each, so ~64 MB at most.
 constexpr uint64_t kMaxRowsPerFile = 2'000'000;
+constexpr unsigned kRemoteIntervalMs = 2000; // live mode: how often remote files are looked at
 // Error/warning groups kept per file. More than are shown, so that live
 // updates, which add to them, count the groups of the whole file.
 constexpr size_t kKeepGroups = 2000;
@@ -131,7 +132,37 @@ void App::worker_loop() {
         try {
             std::vector<InputEntry> entries;
             const bool multi = job->paths.size() > 1;
-            for (const std::string& p : job->paths) {
+            for (size_t k = 0; k < job->paths.size(); ++k) {
+                const std::string& p = job->paths[k];
+                if (k < job->sources.size() && job->sources[k]) {
+                    // Standard input or a remote file: analyze the local copy,
+                    // after copying it (first time) or fetching what is new
+                    // (Analyze again; in live mode that happens in the background).
+                    io::Source& src = *job->sources[k];
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        downloading_ = src.name();
+                    }
+                    download_bytes_ = 0;
+                    std::string err;
+                    bool ok = true;
+                    if (!src.fetched()) {
+                        ok = src.fetch(err, [this](uint64_t n) {
+                            download_bytes_ = n;
+                            if (win_) win_->wake();
+                        }, 400);
+                    } else if (!src.live()) {
+                        ok = src.update(err) != io::Source::Change::Failed;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        downloading_.clear();
+                    }
+                    if (!ok) res->error = err;
+                    if (!src.fetched()) continue; // nothing to show
+                    entries.push_back({src.local_path(), src.size(), multi ? src.display() : src.name()});
+                    continue;
+                }
                 const fs::path path = fs::u8path(p);
                 std::error_code ec;
                 const auto st = fs::status(path, ec);
@@ -203,6 +234,7 @@ void App::request_analysis() {
     auto_filter_ = false;
     auto job = std::make_unique<Job>();
     job->paths = paths_;
+    for (const std::string& p : paths_) job->sources.push_back(source_of(p));
     job->options = current_options();
     job->complete_lines = live_;
     {
@@ -213,8 +245,47 @@ void App::request_analysis() {
     cv_.notify_all();
 }
 
-void App::open(const std::vector<std::string>& paths) {
+std::shared_ptr<io::Source> App::source_of(const std::string& path) const {
+    const auto it = sources_.find(path);
+    return it == sources_.end() ? nullptr : it->second;
+}
+
+void App::open(const std::vector<std::string>& paths_in) {
+    // Standard input and URLs get a Source (a local copy); the path shown
+    // for them is the URL without a password.
+    std::vector<std::string> paths;
+    std::map<std::string, std::shared_ptr<io::Source>> keep;
+    for (const std::string& p : paths_in) {
+        if (!io::is_source(p)) {
+            paths.push_back(p);
+            continue;
+        }
+        std::shared_ptr<io::Source> src = source_of(p == "-" ? "stdin" : p);
+        if (!src) {
+            std::string err;
+            src = io::Source::open(p, err);
+            if (!src) {
+                notify(err, true);
+                continue;
+            }
+            if (src->lacks_password() && src->kind() == io::Source::Kind::Curl) {
+                show_remote_dialog(src->display());
+                remote_user_.text = src->user();
+                remote_error_ = "Please enter the password.";
+                ui_.focus = make_id("rm-pass");
+                continue;
+            }
+        }
+        keep[src->display()] = src;
+        paths.push_back(src->display());
+    }
     if (paths.empty()) return;
+    for (auto& [k, s] : sources_) {
+        if (!keep.count(k)) s->stop_live();
+    }
+    sources_ = std::move(keep);
+    source_errors_.clear();
+    remote_open_ = false;
     paths_ = paths;
     cur_.reset();
     file_idx_ = 0;
@@ -227,7 +298,7 @@ void App::open(const std::vector<std::string>& paths) {
     for (const std::string& p : paths) {
         std::error_code ec;
         const fs::path fp = fs::u8path(p);
-        if (fs::is_directory(fp, ec)) total += 1ull << 30;
+        if (source_of(p) || fs::is_directory(fp, ec)) total += 1ull << 30; // size not known yet
         else total += fs::file_size(fp, ec);
     }
     level_filter_ = total > (1u << 20) ? 1 : 0;
@@ -238,6 +309,13 @@ void App::open(const std::vector<std::string>& paths) {
     browser_open_ = false;
     request_analysis();
     auto_filter_ = level_filter_ == 1;
+    // Live mode: remote copies are kept up to date; piped input is shown as it comes.
+    bool piped = false;
+    for (auto& [k, s] : sources_) {
+        if (live_) s->start_live(kRemoteIntervalMs);
+        piped |= s->kind() == io::Source::Kind::Stdin;
+    }
+    if (piped && !live_) toggle_live();
     if (win_) {
         std::string name = to_utf8(fs::u8path(paths[0]).filename());
         if (name.empty()) name = paths[0];
@@ -255,6 +333,17 @@ void App::take_results() {
     if (r->append) {
         apply_append(*r);
         return;
+    }
+    // A remote file that couldn't be copied: back to the dialog, with the reason.
+    if (!r->error.empty()) {
+        for (const std::string& p : r->paths) {
+            const auto src = source_of(p);
+            if (!src || src->fetched() || src->kind() == io::Source::Kind::Stdin) continue;
+            show_remote_dialog(src->display());
+            remote_user_.text = src->user();
+            remote_error_ = r->error;
+            break;
+        }
     }
     const bool same_paths = cur_ && cur_->paths == r->paths;
     std::string cur_name;
@@ -506,12 +595,22 @@ void App::export_lines() {
 // (log rotation) is analyzed again from the start. While live, analyses
 // stop at the last line break: the line after it may still be written.
 void App::check_live() {
-    if (!live_ || !cur_ || busy()) return;
+    if (!live_) return;
+    for (auto& [k, s] : sources_) { // a remote file that can't be reached for the moment
+        const std::string e = s->last_error();
+        std::string& shown = source_errors_[k];
+        if (e == shown) continue;
+        if (!e.empty()) notify(s->name() + ": " + e + " - still trying", true);
+        else notify(s->name() + ": reachable again");
+        shown = e;
+    }
+    if (!cur_ || busy()) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - live_checked_ < std::chrono::milliseconds(1000)) return;
     live_checked_ = now;
     auto job = std::make_unique<Job>();
     job->paths = cur_->paths;
+    for (const std::string& p : cur_->paths) job->sources.push_back(source_of(p));
     job->options = cur_->options;
     job->complete_lines = true;
     job->append = true;
@@ -639,6 +738,10 @@ void App::apply_append(Results& r) {
 void App::toggle_live() {
     live_ = !live_;
     live_checked_ = std::chrono::steady_clock::now();
+    for (auto& [k, s] : sources_) {
+        if (live_) s->start_live(kRemoteIntervalMs);
+        else s->stop_live();
+    }
     notify(live_ ? "Live: new lines are added as the file grows" : "Live mode off");
     if (live_ || !cur_ || !cur_->complete_lines) return;
     // While live, a last line without a line break was left out; show it.
@@ -779,7 +882,7 @@ bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
     }
 
     const int W = canvas.width(), H = canvas.height();
-    ui_.block = browser_open_;
+    ui_.block = browser_open_ || remote_open_;
     if (paths_.empty()) {
         draw_welcome({0, 0, W, H});
     } else {
@@ -809,6 +912,7 @@ bool App::frame(Canvas& canvas, const Input& in, int scale_percent) {
     }
     ui_.block = false;
     if (browser_open_) draw_browser();
+    if (remote_open_) draw_remote();
     handle_keys();
     ui_.end();
 
@@ -823,6 +927,11 @@ void App::handle_keys() {
     Input& in = ui_.in;
     if (in.key(static_cast<Key>('O'), kModCtrl)) open_dialog(false);
     if (in.key(static_cast<Key>('O'), kModCtrl | kModShift) || in.key(static_cast<Key>('D'), kModCtrl)) open_dialog(true);
+    if (in.key(static_cast<Key>('L'), kModCtrl)) show_remote_dialog();
+    if (remote_open_) {
+        if (in.key(Key::Escape)) remote_open_ = false;
+        return;
+    }
     if (browser_open_) {
         if (in.key(Key::Escape)) browser_open_ = false;
         return;
@@ -902,16 +1011,19 @@ void App::draw_welcome(const Rect& r) {
               "Find errors, warnings and anything else in log files of any size.", t.dim, 1);
 
     const int bw = ui_.sc(170), bh = ui_.sc(40), gap = ui_.sc(14);
-    const Rect b1{cx - bw - gap / 2, cy + ui_.sc(48), bw, bh};
-    const Rect b2{cx + gap / 2, cy + ui_.sc(48), bw, bh};
+    const Rect b1{cx - bw - gap - bw / 2, cy + ui_.sc(48), bw, bh};
+    const Rect b2{cx - bw / 2, cy + ui_.sc(48), bw, bh};
+    const Rect b3{cx + bw / 2 + gap, cy + ui_.sc(48), bw, bh};
     if (ui_.button(make_id("w-open"), b1, "Open file...", Ui::ButtonKind::Primary, icons::file)) open_dialog(false);
     if (ui_.button(make_id("w-folder"), b2, "Open folder...", Ui::ButtonKind::Normal, icons::folder)) open_dialog(true);
-    const std::string hint = win_ && win_->has_native_dialogs() ? "or drop log files here  \xC2\xB7  Ctrl+O  \xC2\xB7  Ctrl+D"
-                                                                 : "Ctrl+O  \xC2\xB7  Ctrl+D  \xC2\xB7  or pass files on the command line";
+    if (ui_.button(make_id("w-remote"), b3, "From a server...", Ui::ButtonKind::Normal, icons::server)) show_remote_dialog();
+    const std::string hint = win_ && win_->has_native_dialogs()
+                                 ? "or drop log files here  \xC2\xB7  Ctrl+O  \xC2\xB7  Ctrl+D  \xC2\xB7  Ctrl+L"
+                                 : "Ctrl+O  \xC2\xB7  Ctrl+D  \xC2\xB7  Ctrl+L  \xC2\xB7  or pass files on the command line";
     c.text_in(ui_.sans(), {r.x, b1.bottom() + ui_.sc(18), r.w, ui_.sc(20)}, hint, t.faint, 1);
 
     char info[160];
-    std::snprintf(info, sizeof(info), "%u threads  \xC2\xB7  %s  \xC2\xB7  nothing leaves this computer",
+    std::snprintf(info, sizeof(info), "%u threads  \xC2\xB7  %s  \xC2\xB7  your logs are never uploaded anywhere",
                   pool_->size(), kernel_name());
     c.text_in(ui_.sans(), {r.x, r.bottom() - ui_.sc(40), r.w, ui_.sc(20)}, info, t.faint, 1);
 }
@@ -956,6 +1068,9 @@ void App::draw_topbar(const Rect& r) {
     bx -= ui_.sc(116) + ui_.sc(8);
     if (ui_.button(make_id("open-file"), {bx, by, ui_.sc(116), bh}, "Open file", Ui::ButtonKind::Normal, icons::file))
         open_dialog(false);
+    bx -= rw + ui_.sc(8);
+    if (ui_.button(make_id("open-remote"), {bx, by, rw, bh}, "", Ui::ButtonKind::Normal, icons::server)) show_remote_dialog();
+    if (ui_.hovering({bx, by, rw, bh})) ui_.tooltip_text("Open a log from a server: HTTP, FTP, SFTP (Ctrl+L)");
 
     // path, as breadcrumb text
     std::string shown;
@@ -979,7 +1094,15 @@ void App::draw_status(const Rect& r) {
     if (busy) {
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
         icons::spinner(c, {x, r.y + (r.h - ui_.sc(14)) / 2, ui_.sc(14), ui_.sc(14)}, t.accent, secs);
-        x = c.text_in(ui_.sans(), {x + ui_.sc(20), r.y, ui_.sc(200), r.h}, "Analyzing\xE2\x80\xA6", t.text) + ui_.sc(16);
+        std::string what = "Analyzing\xE2\x80\xA6";
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!downloading_.empty()) {
+                what = "Copying " + downloading_ + "\xE2\x80\xA6";
+                if (download_bytes_ > 0) what += "  " + fmt_bytes(download_bytes_);
+            }
+        }
+        x = c.text_in(ui_.sans(), {x + ui_.sc(20), r.y, ui_.sc(360), r.h}, what, t.text) + ui_.sc(16);
     }
     if (cur_) {
         char buf[256];
@@ -1871,6 +1994,105 @@ void App::draw_browser() {
     }
     c.text_in(ui_.sans(), {r.x + pad, by, w / 2, bh},
               browser_folder_mode_ ? "Every text file below it is analyzed." : "Double-click a folder to open it.", t.faint);
+}
+// ===========================================================================
+// Open from a server
+// ===========================================================================
+
+void App::show_remote_dialog(const std::string& url) {
+    remote_open_ = true;
+    browser_open_ = false;
+    remote_error_.clear();
+    remote_pass_.secret = true;
+    if (!url.empty()) remote_url_.text = url;
+    remote_url_.cursor = remote_url_.text.size();
+    ui_.focus = make_id("rm-url");
+    dirty_ = true;
+}
+
+void App::open_remote() {
+    std::string url = remote_url_.text;
+    while (!url.empty() && url.back() == ' ') url.pop_back();
+    while (!url.empty() && url.front() == ' ') url.erase(0, 1);
+    if (url.empty()) {
+        remote_error_ = "Enter the address of the log file.";
+        return;
+    }
+    if (url.find("://") == std::string::npos) url = "sftp://" + url; // "server/var/log/x.log"
+    std::string err;
+    auto src = io::Source::open(url, err);
+    if (!src) {
+        remote_error_ = err;
+        return;
+    }
+    if (!remote_user_.text.empty()) src->set_user(remote_user_.text);
+    if (!remote_pass_.text.empty()) src->set_password(remote_pass_.text);
+    if (src->lacks_password() && src->kind() == io::Source::Kind::Curl) {
+        remote_error_ = "Please enter the password.";
+        ui_.focus = make_id("rm-pass");
+        return;
+    }
+    sources_.erase(src->display()); // a new copy, with these credentials
+    sources_[src->display()] = src;
+    remote_pass_.text.clear();
+    remote_pass_.cursor = 0;
+    open({src->display()});
+}
+
+void App::draw_remote() {
+    Canvas& c = *c_;
+    const Theme& t = ui_.t;
+    c.fill_rect({0, 0, c.width(), c.height()}, with_alpha(rgb(0x000000), 150));
+    const int w = std::min(ui_.sc(640), c.width() - ui_.sc(40)), h = std::min(ui_.sc(400), c.height() - ui_.sc(40));
+    const Rect r{(c.width() - w) / 2, (c.height() - h) / 2, w, h};
+    c.fill_round_rect(r, ui_.sc(12), t.panel);
+    c.stroke_round_rect(r, ui_.sc(12), 1.0f, t.border);
+    const int pad = ui_.sc(20);
+    ui_.block = false; // the dialog's own widgets take input
+    const int isz = ui_.sc(20);
+    icons::server(c, {r.x + pad, r.y + ui_.sc(17), isz, isz}, t.accent);
+    c.text_in(ui_.title(), {r.x + pad + isz + ui_.sc(10), r.y + ui_.sc(12), w - 2 * pad, ui_.sc(30)}, "Open from a server",
+              t.text);
+    if (ui_.button(make_id("rm-close"), {r.right() - pad - ui_.sc(32), r.y + ui_.sc(12), ui_.sc(32), ui_.sc(30)}, "",
+                   Ui::ButtonKind::Ghost, icons::close)) {
+        remote_open_ = false;
+        return;
+    }
+    const int fh = ui_.sc(36), lh = ui_.sc(20);
+    int y = r.y + ui_.sc(58);
+    bool submit = false;
+    c.text_in(ui_.sans(), {r.x + pad, y, w - 2 * pad, lh}, "Address of the log file", t.dim);
+    y += lh + ui_.sc(4);
+    submit |= ui_.text_field(make_id("rm-url"), {r.x + pad, y, w - 2 * pad, fh}, remote_url_,
+                             "sftp://server/var/log/app.log   https://...   ftp://...", icons::server);
+    y += fh + ui_.sc(14);
+    const int half = (w - 2 * pad - ui_.sc(12)) / 2;
+    c.text_in(ui_.sans(), {r.x + pad, y, half, lh}, "User (if not in the address)", t.dim);
+    c.text_in(ui_.sans(), {r.x + pad + half + ui_.sc(12), y, half, lh}, "Password", t.dim);
+    y += lh + ui_.sc(4);
+    submit |= ui_.text_field(make_id("rm-user"), {r.x + pad, y, half, fh}, remote_user_, "user name");
+    submit |= ui_.text_field(make_id("rm-pass"), {r.x + pad + half + ui_.sc(12), y, half, fh}, remote_pass_,
+                             "empty: SSH key / none");
+    y += fh + ui_.sc(14);
+    const Rect info{r.x + pad, y, w - 2 * pad, ui_.sc(60)};
+    if (!remote_error_.empty()) {
+        c.text_in(ui_.sans(), {info.x, info.y, info.w, lh}, remote_error_, t.error);
+    } else {
+        c.text_in(ui_.sans(), {info.x, info.y, info.w, lh},
+                  "HTTP(S), FTP(S) and SFTP (SFTP access is enough, no shell needed).", t.faint);
+        c.text_in(ui_.sans(), {info.x, info.y + lh, info.w, lh},
+                  "The log is copied to this computer; in live mode only new lines are fetched.", t.faint);
+        c.text_in(ui_.sans(), {info.x, info.y + 2 * lh, info.w, lh},
+                  "The password is used for this connection only and is not saved.", t.faint);
+    }
+    const int bh = ui_.sc(36), by = r.bottom() - pad - bh, bw = ui_.sc(120);
+    if (ui_.button(make_id("rm-open"), {r.right() - pad - bw, by, bw, bh}, "Open", Ui::ButtonKind::Primary)) submit = true;
+    if (ui_.button(make_id("rm-cancel"), {r.right() - pad - bw - ui_.sc(10) - ui_.sc(100), by, ui_.sc(100), bh},
+                   "Cancel")) {
+        remote_open_ = false;
+        return;
+    }
+    if (submit) open_remote();
 }
 
 } // namespace fastlog::gui

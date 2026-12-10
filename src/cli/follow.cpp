@@ -235,7 +235,8 @@ bool read_new(Watched& w, const inspect::Query& q, Out& out, const Config& cfg, 
 
 } // namespace
 
-int follow(const std::vector<InputEntry>& files, const inspect::Query& query, const Config& config, uint64_t tail) {
+int follow(const std::vector<InputEntry>& files, const inspect::Query& query, const Config& config, uint64_t tail,
+           const std::function<bool()>& tick) {
     // Every selected line is printed: no limit, no groups.
     inspect::Options o = query.options();
     o.max_stored = UINT64_MAX;
@@ -259,6 +260,7 @@ int follow(const std::vector<InputEntry>& files, const inspect::Query& query, co
     if (watched.empty()) return 2;
 
     for (;;) {
+        if (platform::interrupted()) return 0;
         bool behind = false;
         for (Watched& w : watched) {
             platform::InputFile& f = *w.file;
@@ -308,7 +310,18 @@ int follow(const std::vector<InputEntry>& files, const inspect::Query& query, co
             behind = true;
         }
         out.flush();
-        if (!behind) platform::sleep_ms(250);
+        if (!behind) {
+            if (tick && tick()) {
+                // The input has ended: print the rest, also a last line without a line break.
+                for (Watched& w : watched) {
+                    while (read_new(w, q, out, cfg, buf, w.file->refresh_size(), true)) {
+                    }
+                }
+                out.flush();
+                return 0;
+            }
+            platform::sleep_ms(250);
+        }
     }
 }
 
