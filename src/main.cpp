@@ -2,6 +2,7 @@
 #include "analyzer.hpp"
 #include "cli/follow.hpp"
 #include "cli/glob.hpp"
+#include "cli/options.hpp"
 #include "cli/remote.hpp"
 #include "cli/serve.hpp"
 #include "cli/report.hpp"
@@ -25,7 +26,7 @@
 
 using namespace fastlog;
 
-constexpr const char* VERSION = "1.2.0";
+constexpr const char* VERSION = "1.2.1";
 constexpr const char* GITHUB_REPO = "AGDNoob/FastLog";
 
 namespace {
@@ -249,6 +250,10 @@ int main(int argc, char* argv[]) {
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "--") break;
+        if (cli::takes_value(a)) { // whatever comes next is the value, even "-foo"
+            ++i;
+            continue;
+        }
         // "-C3" = "-C 3"
         if (a.size() > 2 && a[0] == '-' && std::strchr(kWithValue, a[1])) {
             const std::string opt = a.substr(0, 2), val = a.substr(2);
@@ -586,6 +591,7 @@ int main(int argc, char* argv[]) {
                     }
                     any_directory = true;
                     for (const std::string& name : names) {
+                        if (!globs.empty() && !globs.accepts(name)) continue;
                         auto e = src->open_entry(name, err);
                         if (!e) {
                             std::cerr << "Error: " << err << "\n";

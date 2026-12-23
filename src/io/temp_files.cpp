@@ -51,6 +51,7 @@ void remove_all_temp_files() {
         std::filesystem::remove(platform::native_path(p), ec);
     }
     r.files.clear();
+    platform::remove_temp_folder();
 }
 
 std::string size_text(uint64_t bytes) {

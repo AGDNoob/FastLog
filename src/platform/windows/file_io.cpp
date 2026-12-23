@@ -188,6 +188,8 @@ std::filesystem::path make_temp_path(const std::string& suffix) {
     return base / std::filesystem::u8path(name);
 }
 
+void remove_temp_folder() {} // %TEMP% is per user already
+
 void sleep_ms(unsigned ms) { Sleep(ms); }
 
 } // namespace fastlog::platform

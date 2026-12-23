@@ -76,7 +76,10 @@ private:
 // sparse, takes no disk space
 bool create_sparse_file(const std::filesystem::path& path, uint64_t size);
 
+// linux: inside a private (0700) folder per process. guessable names right in /tmp
+// are a gift to everyone else on that machine
 std::filesystem::path make_temp_path(const std::string& suffix);
+void remove_temp_folder(); // at exit, if there is one
 
 void sleep_ms(unsigned ms);
 

@@ -1,6 +1,7 @@
 #include "source.hpp"
 
 #include "../platform/platform.hpp"
+#include "ssh.hpp"
 #include "temp_files.hpp"
 
 #include <algorithm>
@@ -275,6 +276,11 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
         error = "no server name in " + arg;
         return nullptr;
     }
+    // sftp://-Dprogram/x used to START that program. yeah.
+    if (!valid_host(s->host_)) {
+        error = "not a server name: " + s->host_;
+        return nullptr;
+    }
     for (char c : s->port_) {
         if (!std::isdigit(static_cast<unsigned char>(c))) {
             error = "not a port number: " + s->port_;
@@ -304,6 +310,7 @@ std::shared_ptr<Source> Source::open(const std::string& arg, std::string& error)
         std::string p = percent_decode(s->listing_ ? bare_path.substr(0, bare_path.rfind('/') + 1) : bare_path);
         if (p.rfind("/~/", 0) == 0) p = p.substr(3);
         if (p.empty()) p = ".";
+        if (p[0] == '-') p = "./" + p; // same story, for the get command
         s->remote_path_ = p;
         s->program_ = platform::find_program("sftp");
         if (s->program_.empty()) {
@@ -424,6 +431,7 @@ int Source::run_sftp(const std::string& command, std::string& errors,
         spec.args.push_back(port_);
     }
     if (!user_.empty()) spec.args.push_back("-oUser=" + user_);
+    spec.args.push_back("--");
     spec.args.push_back(host_);
     spec.input = command + "\n";
     const std::string self = platform::self_path().u8string();
@@ -622,39 +630,53 @@ bool Source::room_for(uint64_t need, std::string& error) const {
     return false;
 }
 
+bool Source::low_space(uint64_t extra) const {
+    return platform::free_space(local_.parent_path()) < kMinFreeBytes + extra;
+}
+
+std::string Source::full_message() const {
+    return host_ + ": stopped copying " + name_ + ": this computer's disk is almost full (" +
+           size_text(kMinFreeBytes) + " stays free)";
+}
+
+// sftp writes the file itself, so watch the disk from the side
+int Source::sftp_transfer(const std::string& command, std::string& errors, bool& disk_full,
+                          const std::function<void(uint64_t)>& progress) {
+    std::atomic<bool> done{false}, full{false};
+    std::thread ticker([&] {
+        for (int k = 0; !done; ++k) {
+            if (progress) progress(file_size_or_0(local_));
+            if (k % 2 == 0 && low_space()) {
+                full = true;
+                cancel_ = true;
+            }
+            for (int i = 0; i < 5 && !done; ++i) platform::sleep_ms(50);
+        }
+    });
+    const int rc = run_sftp(command, errors);
+    done = true;
+    ticker.join();
+    disk_full = full;
+    if (full) cancel_ = false;
+    return rc;
+}
+
 bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& progress) {
     const uint64_t expected = remote_size();
     if (expected != UINT64_MAX && !room_for(expected, error)) return false;
-    std::atomic<bool> disk_full{false};
-    auto check_space = [&] {
-        if (platform::free_space(local_.parent_path()) < kMinFreeBytes) {
-            disk_full = true;
-            cancel_ = true;
-        }
-    };
+    bool disk_full = false;
     auto full_error = [&] {
-        cancel_ = false;
-        error = host_ + ": stopped copying " + name_ + ": this computer's disk is almost full (" +
-                size_text(kMinFreeBytes) + " stays free)";
+        error = full_message();
         return false;
     };
     if (kind_ == Kind::Sftp) {
-        std::atomic<bool> done{false};
-        std::thread ticker([&] {
-            for (int k = 0; !done; ++k) {
-                if (progress) progress(file_size_or_0(local_));
-                if (k % 2 == 0) check_space();
-                platform::sleep_ms(250);
-            }
-        });
         // windows sftp can't write a file that's open for reading -> first copy goes
         // straight to temp, later ones to a side file that gets copied over
         const bool direct = !fetched_;
         const std::filesystem::path target = direct ? local_ : new_temp_file(".part");
         std::string errors;
-        const int rc = run_sftp("get " + sftp_quote(remote_path_) + " " + sftp_quote(slashed(target)), errors);
-        done = true;
-        ticker.join();
+        const int rc = sftp_transfer("get " + sftp_quote(remote_path_) + " " + sftp_quote(slashed(target)), errors,
+                                     disk_full, progress);
         bool ok = rc == 0;
         if (disk_full) {
             if (!direct) remove_temp_file(target);
@@ -683,9 +705,9 @@ bool Source::full_copy(std::string& error, const std::function<void(uint64_t)>& 
     auto last = std::chrono::steady_clock::now();
     bool write_failed = false;
     const CurlResult r = run_curl("", [&](const char* p, size_t n) {
-        if ((got >> 26) != ((got + n) >> 26)) {
-            check_space();
-            if (disk_full) return false;
+        if ((got >> 26) != ((got + n) >> 26) && low_space(64u << 20)) {
+            disk_full = true;
+            return false;
         }
         if (!out.write(p, n)) {
             write_failed = true;
@@ -794,6 +816,20 @@ Source::Change Source::update(std::string& error) {
         if (!full_copy(error, {})) return Change::Failed;
         return size_ ? Change::Grew : Change::None;
     }
+    // after running out of space: don't download the same stuff again every 2 seconds
+    // just to throw it away
+    if (low_space(space_needed_)) {
+        error = full_message();
+        return Change::Failed;
+    }
+    space_needed_ = 0;
+    bool disk_full = false;
+    auto out_of_space = [&](const std::filesystem::path& part) {
+        space_needed_ = std::max<uint64_t>(2 * file_size_or_0(part), 64u << 20);
+        remove_temp_file(part);
+        error = full_message();
+        return Change::Failed;
+    };
 
     if (kind_ == Kind::Sftp) {
         // reget only looks at the local size. so: sparse placeholder kOverlap bytes
@@ -809,7 +845,16 @@ Source::Change Source::update(std::string& error) {
             return Change::Failed;
         }
         std::string errors;
-        const int rc = run_sftp("reget " + sftp_quote(remote_path_) + " " + sftp_quote(slashed(part)), errors);
+        const int rc = sftp_transfer("reget " + sftp_quote(remote_path_) + " " + sftp_quote(slashed(part)), errors,
+                                     disk_full, {});
+        const uint64_t part_size = file_size_or_0(part);
+        // it's in there twice for a moment: part + appended to the copy
+        if (disk_full || (rc == 0 && part_size > have && low_space(part_size - have))) {
+            space_needed_ = std::max<uint64_t>(2 * (part_size > start ? part_size - start : 0), 64u << 20);
+            remove_temp_file(part);
+            error = full_message();
+            return Change::Failed;
+        }
         Change result = Change::Failed;
         if (rc != 0) {
             if (contains(errors, "larger than remote") || contains(errors, "smaller than local")) {
@@ -817,7 +862,7 @@ Source::Change Source::update(std::string& error) {
             } else {
                 error = sftp_error(errors);
             }
-        } else if (file_size_or_0(part) < have || read_part(part, start, static_cast<size_t>(k)) != tail) {
+        } else if (part_size < have || read_part(part, start, static_cast<size_t>(k)) != tail) {
             result = full_copy(error, {}) ? Change::Replaced : Change::Failed;
         } else {
             platform::OutputFile app;
@@ -849,11 +894,18 @@ Source::Change Source::update(std::string& error) {
         return Change::Failed;
     }
     bool write_failed = false;
+    uint64_t got = 0;
     const CurlResult r = run_curl("range = \"" + std::to_string(start) + "-\"\n", [&](const char* p, size_t n) {
+        if ((got >> 26) != ((got + n) >> 26) && low_space(64u << 20)) {
+            disk_full = true;
+            return false;
+        }
+        got += n;
         if (!out.write(p, n)) write_failed = true;
         return !write_failed;
     });
     out.close();
+    if (disk_full) return out_of_space(part);
     const bool http = scheme_ == "http" || scheme_ == "https";
     Change result = Change::Failed;
     if (write_failed) {
@@ -867,6 +919,7 @@ Source::Change Source::update(std::string& error) {
         // 200 = server ignored the range and sent everything
         const uint64_t at = http && r.code == 200 ? start : 0;
         if (body >= at + k && read_part(part, at, static_cast<size_t>(k)) == tail) {
+            if (low_space(body - at - k)) return out_of_space(part);
             platform::OutputFile app;
             uint64_t added = 0;
             if (!app.append(platform::native_path(local_)) || !copy_from(part, at + k, app, added) || !app.close()) {

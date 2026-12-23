@@ -5,6 +5,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace fastlog::io {
@@ -55,6 +56,16 @@ bool is_ssh_url(const std::string& arg) {
     return arg.size() > 6 && (arg.compare(0, 6, "ssh://") == 0 || arg.compare(0, 6, "SSH://") == 0);
 }
 
+// same rules as openssh. aliases from ~/.ssh/config can look funny, so no whitelist
+bool valid_host(const std::string& host) {
+    if (host.empty() || host[0] == '-') return false;
+    for (char c : host) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isspace(u) || std::iscntrl(u) || std::strchr("'`\"$\\;&<>|(){}", c)) return false;
+    }
+    return true;
+}
+
 bool parse_ssh_url(const std::string& url, SshTarget& t, std::string& error) {
     t = SshTarget();
     if (!is_ssh_url(url)) {
@@ -84,15 +95,13 @@ bool parse_ssh_url(const std::string& url, SshTarget& t, std::string& error) {
         t.host = hostport.substr(0, colon);
         if (colon != std::string::npos) t.port = hostport.substr(colon + 1);
     }
-    if (t.host.empty() || t.host[0] == '-') {
+    if (t.host.empty()) {
         error = "no server name in " + url;
         return false;
     }
-    for (char c : t.host) {
-        if (std::isspace(static_cast<unsigned char>(c))) {
-            error = "not a server name: " + t.host;
-            return false;
-        }
+    if (!valid_host(t.host)) {
+        error = "not a server name: " + t.host;
+        return false;
     }
     for (char c : t.port) {
         if (!std::isdigit(static_cast<unsigned char>(c))) {

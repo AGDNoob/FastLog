@@ -199,7 +199,7 @@ files.
 
 | Option | Meaning |
 | ------ | ------- |
-| `--glob PATTERN` | In folders, only files whose path (relative to the folder) matches PATTERN. `!PATTERN` leaves files out. Repeatable. `*` and `?` do not cross `/`; `**` does; `[a-z]` and `[!a-z]` are character sets. A pattern without `/` is matched against the file name alone. |
+| `--glob PATTERN` | In folders (also `sftp://` and `ftp://` ones), only files whose path (relative to the folder) matches PATTERN. `!PATTERN` leaves files out. Repeatable. `*` and `?` do not cross `/`; `**` does; `[a-z]` and `[!a-z]` are character sets. A pattern without `/` is matched against the file name alone. |
 | `--flat` | Do not descend into subfolders. |
 
 Files given directly on the command line are always read, `--glob` only filters what is
@@ -794,6 +794,7 @@ src/
 │   ├── follow.cpp      --follow: polling, rotation, tail
 │   ├── remote.cpp      ssh:// on the command line, --remove-agent
 │   ├── serve.cpp       FastLog on a server, answering the window (--agent --serve)
+│   ├── options.hpp     the options that take a value
 │   └── glob.hpp        --glob patterns
 ├── io/
 │   ├── gzip.cpp        inflate (RFC 1951/1952), multi-member files, CRC check

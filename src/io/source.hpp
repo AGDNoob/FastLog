@@ -81,6 +81,10 @@ private:
     uint64_t remote_size();
     // would leave less than kMinFreeBytes on this machine
     bool room_for(uint64_t need, std::string& error) const;
+    bool low_space(uint64_t extra = 0) const;
+    std::string full_message() const;
+    int sftp_transfer(const std::string& command, std::string& errors, bool& disk_full,
+                      const std::function<void(uint64_t)>& progress);
     CurlResult run_curl(const std::string& extra_config, const std::function<bool(const char*, size_t)>& sink);
     int run_sftp(const std::string& command, std::string& errors,
                  const std::function<bool(const char*, size_t)>& out = {});
@@ -102,6 +106,7 @@ private:
     std::atomic<uint64_t> size_{0};
     std::atomic<bool> fetched_{false};
     std::atomic<bool> cancel_{false};
+    uint64_t space_needed_ = 0; // live mode, after the disk was full
 
     std::thread pump_;
     std::mutex pump_mu_;

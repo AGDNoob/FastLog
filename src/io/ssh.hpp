@@ -17,6 +17,9 @@ namespace fastlog::io {
 
 bool is_ssh_url(const std::string& arg);
 
+// the host ends up as an argument of ssh/sftp. "-Dcalc" is not a host
+bool valid_host(const std::string& host);
+
 struct SshTarget {
     std::string user, password, host, port;
     std::string path; // absolute or relative to home

@@ -18,6 +18,12 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# x86-64 only for now
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+    echo "Error: there is no FastLog binary for $(uname -s) $(uname -m), please build it from source"
+    exit 1
+fi
+
 # Check for curl or wget
 if command -v curl &> /dev/null; then
     DOWNLOADER="curl -fsSL -o"
@@ -35,8 +41,9 @@ $DOWNLOADER "$TMP_FILE" "$DOWNLOAD_URL"
 
 # Install
 echo "Installing to $INSTALL_DIR/$BINARY_NAME..."
+# readable for everyone, not just +x: with ssh:// fastlog copies itself to the server
+chmod 755 "$TMP_FILE"
 mv "$TMP_FILE" "$INSTALL_DIR/$BINARY_NAME"
-chmod +x "$INSTALL_DIR/$BINARY_NAME"
 
 echo ""
 echo "Done! Run 'fastlog --help' to get started."

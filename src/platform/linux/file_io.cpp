@@ -144,11 +144,30 @@ bool OutputFile::close() noexcept {
 
 std::string OutputFile::describe_error() const { return std::strerror(static_cast<int>(error_)); }
 
+namespace {
+
+std::atomic<bool> g_have_temp_folder{false};
+
+const std::string& temp_folder() {
+    static const std::string* folder = [] { // never destroyed: used from atexit
+        const char* dir = std::getenv("TMPDIR");
+        std::string t = std::string(dir && *dir ? dir : "/tmp") + "/fastlog-XXXXXX";
+        if (::mkdtemp(t.data())) g_have_temp_folder = true;
+        else t = "/nonexistent"; // creating files fails with a proper message then
+        return new std::string(t);
+    }();
+    return *folder;
+}
+
+} // namespace
+
 std::filesystem::path make_temp_path(const std::string& suffix) {
     static std::atomic<unsigned> counter{0};
-    const char* dir = std::getenv("TMPDIR");
-    std::filesystem::path base = dir && *dir ? std::filesystem::path(dir) : std::filesystem::path("/tmp");
-    return base / ("fastlog-" + std::to_string(getpid()) + "-" + std::to_string(++counter) + suffix);
+    return std::filesystem::path(temp_folder()) / (std::to_string(++counter) + suffix);
+}
+
+void remove_temp_folder() {
+    if (g_have_temp_folder) ::rmdir(temp_folder().c_str());
 }
 
 void sleep_ms(unsigned ms) {

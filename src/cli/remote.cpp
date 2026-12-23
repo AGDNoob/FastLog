@@ -1,4 +1,5 @@
 #include "remote.hpp"
+#include "options.hpp"
 
 #include "../io/ssh.hpp"
 #include "../io/temp_files.hpp"
@@ -11,27 +12,6 @@
 #include <thread>
 
 namespace fastlog::cli {
-
-namespace {
-
-bool takes_value(const std::string& a) {
-    static const char* with_value[] = {"-e", "-r", "-a", "-x", "-m", "-j", "-A", "-B", "-C"};
-    for (const char* w : with_value) {
-        if (a == w) return true;
-    }
-    if (a.size() > 2 && a[0] == '-' && a[1] == '-' && a.find('=') == std::string::npos) {
-        static const char* long_with_value[] = {"--search", "--regex", "--all-of", "--exclude", "--max-count",
-                                                "--threads", "--and", "--context", "--where", "--level",
-                                                "--since", "--until", "--top", "--tail", "--user", "--interval",
-                                                "--glob", "--baseline", "--save-baseline", "--color"};
-        for (const char* w : long_with_value) {
-            if (a == w) return true;
-        }
-    }
-    return false;
-}
-
-} // namespace
 
 int remove_agent_main(const std::string& url, const std::string& user) {
     io::SshTarget t;
